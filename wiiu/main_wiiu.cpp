@@ -237,6 +237,8 @@ char selectedFilePath[512] = "";
 static FILE *log_file;
 static int fastmem = -1;   // wiiu.cfg fastmem=: 0 off, 1 on; -1: the picker's option decides
 static bool controller_type_set;   // wiiu.cfg set g_controller_type: it wins over the picker's light gun option
+static bool idle_x3_set;           // wiiu.cfg set g_idle_x3_preset: it wins over the per-game list
+extern "C" int g_idle_x3_preset;   // presets_generated.cpp: the JIT's idle-loop rule, x3 instead of x30
 extern int wiiu_rt_width;   // present_gx2.cpp
 void wiiu_disc_stats();     // disc_cache_wiiu.cpp
 // exp_gx2_core: the emulator parks here, between frames, before the foreground is released, so GX2 can shut down
@@ -695,6 +697,7 @@ static void load_wiiu_cfg()
                     found = true;
                 }
             controller_type_set |= !strcmp(key, "g_controller_type");
+            idle_x3_set |= !strcmp(key, "g_idle_x3_preset");
             printf("[wiiu] cfg %s=%s%s\n", key, value, found ? "" : " (unknown key, ignored)");
         }
     }
@@ -1056,6 +1059,21 @@ static int app_main()
                     {
                         g_controller_type = 1;
                         printf("[wiiu] %s: light gun on (a gun game)\n", g);
+                    }
+        }
+        {
+            // games whose wait loops the JIT's x30 idle rule over-bills: they run out of emulated time and skip
+            // frames (SF3 56 of 60, Jet Grind Radio 24 of 30); Reicast's x3 keeps them whole. Not for every
+            // game: HotD2 spends ~2.7x the JIT time with x3. The name is the disc file's
+            static const char *const x3_games[] = { "Street Fighter III", "Jet Grind Radio", "Jet Set Radio",
+                                                    "Crazy Taxi (" };
+            if (!idle_x3_set)
+                for (const char *g : x3_games)
+                    if (strcasestr(selectedFilePath, g))
+                    {
+                        g_idle_x3_preset = 1;
+                        printf("[wiiu] %s: idle loops x3\n", g);
+                        break;
                     }
         }
         if (!rt_width_set)
