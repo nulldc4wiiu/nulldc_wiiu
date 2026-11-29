@@ -16,6 +16,7 @@
 #include <string.h>
 #include <vector>
 #include "types.h"
+#include "dc/pvr/vram_track.h"
 #include "plugs/drkPvr/drkPvr.h"
 #include "plugs/drkPvr/regs.h"
 #include "plugs/drkPvr/ta_structs.h"
@@ -229,9 +230,8 @@ static void decode(TCW tcw, u32 *out, u32 pitch, u32 w, u32 h)
     }
 }
 
-// the VRAM bytes a texture occupies (whole mip chain and VQ codebook included) and, if palettised, its palette;
-// unless full, a texture over 1 KB is sampled: its first and last 32 words and 128 spread in between
-static u32 checksum(TCW tcw, TSP tsp, u32 w, u32 h, bool full)
+// the VRAM bytes a texture occupies from its address, whole mip chain and VQ codebook included, up to the end of VRAM
+static u32 texture_span(TCW tcw, u32 w, u32 h)
 {
     const u32 fmt = tcw.NO_PAL.PixelFmt;
     const bool vq = tcw.NO_PAL.VQ_Comp, mip = tcw.NO_PAL.MipMapped;
@@ -244,10 +244,19 @@ static u32 checksum(TCW tcw, TSP tsp, u32 w, u32 h, bool full)
         bytes += 2048;
     if (tcw.NO_PAL.ScanOrder && fmt < 5 && tcw.NO_PAL.StrideSel)
         bytes = (TEXT_CONTROL & 31) * 32 * h * 2;   // linear with a stride wider than the texture
+    const u32 limit = VRAM_MASK + 1 - addr;
+    return (bytes < limit ? bytes : limit) & ~3u;
+}
+
+// the texture's VRAM bytes (texture_span) and, if palettised, its palette; unless full, a texture over 1 KB is
+// sampled: its first and last 32 words and 128 spread in between
+static u32 checksum(TCW tcw, TSP tsp, u32 w, u32 h, bool full)
+{
+    const u32 fmt = tcw.NO_PAL.PixelFmt;
+    const u32 addr = (tcw.NO_PAL.TexAddr << 3) & VRAM_MASK;
     u32 sum = 0x811C9DC5;
     const u32 *p = (const u32 *)&PVRPARAMS.vram[addr];
-    const u32 words = bytes / 4, limit = (VRAM_MASK + 1 - addr) / 4;
-    const u32 n = words < limit ? words : limit;
+    const u32 n = texture_span(tcw, w, h) / 4;
     if (full || n <= 256)
     {
         for (u32 i = 0; i < n; i++)
@@ -289,6 +298,7 @@ struct TexEntry
     u16 scene_idx;
     bool linked;      // in a hash bucket
     bool fresh_decode;   // the current image was never decoded: decode into it rather than the next
+    u32 checked_epoch;   // vram_wepoch at the last check: a page stamped since gets the full checksum
 };
 
 // Surfaces of replaced or evicted entries, freed once no scene in flight can draw with them: a surface dropped
@@ -308,6 +318,27 @@ static inline u32 bucket_of(u32 tcw, u32 size) { return ((tcw * 0x9E3779B1u) ^ s
 u32 texture_decodes;
 OSTime texture_decode_ticks;   // spent decoding and checksumming, for the GX2 thread's time report
 static TexEntry cache[CACHE_SIZE];
+// Written VRAM pages: the write paths stamp them with vram_wepoch (dc/pvr/vram_track.h, upstream's
+// tex_cache=normal_plus tracking, on for this renderer), and wiiu_textures_begin moves the epoch on every scene. The
+// emulator thread stamps, the intake thread checks: a stamp seen a scene late only delays the full check by a scene.
+static bool written_since(u32 addr, u32 bytes, u32 epoch)
+{
+    if (!bytes)
+        return false;
+    const u32 last = (addr + bytes - 1) >> VRAM_WPAGE_SHIFT;
+    for (u32 p = addr >> VRAM_WPAGE_SHIFT; p <= last; p++)
+    {
+        const u32 block = p >> (VRAM_WCOARSE_SHIFT - VRAM_WPAGE_SHIFT);
+        if ((s32)(vram_wstamp_coarse[block] - epoch) < 0)
+        {
+            p = ((block + 1) << (VRAM_WCOARSE_SHIFT - VRAM_WPAGE_SHIFT)) - 1;   // nothing in this 64 KB since
+            continue;
+        }
+        if ((s32)(vram_wstamp[p] - epoch) >= 0)
+            return true;
+    }
+    return false;
+}
 
 static void create(TexEntry &e, u32 w, u32 h, u32 levels)
 {
@@ -451,12 +482,16 @@ static bool update(TexEntry *e, u32 frame_seq)
     TSP tsp; tsp.full = 0;
     tsp.TexU = e->size >> 3;
     tsp.TexV = e->size & 7;
-    // the sampled sum every frame; the full one when that changed, on fresh entries, and on every 16th frame
-    // (staggered across entries) to catch writes the samples miss
     const u32 sampled = checksum(tcw, tsp, w, h, false);
     bool changed = e->fresh || sampled != e->sampled_sum;
     u32 full = e->full_sum;
-    if (changed || ((frame_seq + (u32)(e - cache)) & 15) == 0)
+    // full checksum: the samples changed, a DMA/SQ write hit its pages, or every 16th frame (staggered) for
+    // CPU stores the samples miss
+    const u32 i = (u32)(e - cache);
+    const bool written = !changed && written_since((tcw.NO_PAL.TexAddr << 3) & VRAM_MASK, texture_span(tcw, w, h),
+                                                   e->checked_epoch);
+    e->checked_epoch = vram_wepoch;
+    if (changed || written || ((frame_seq + i) & 15) == 0)
     {
         full = checksum(tcw, tsp, w, h, true);
         changed |= full != e->full_sum;
@@ -501,7 +536,12 @@ static bool update(TexEntry *e, u32 frame_seq)
 // strip gets an index into the scene's own table of texture descriptors, copied in on first use and decoded or
 // refreshed for this scene, so drawing never reads the cache another thread may be changing. The images that
 // were decoded go into inv: the GX2 thread invalidates the GPU's copies before drawing the scene.
-void wiiu_textures_begin(u32 scene_seq) { building_scene = scene_seq; }
+void wiiu_textures_begin(u32 scene_seq)
+{
+    building_scene = scene_seq;
+    vram_wtrack = true;   // upstream's VRAM write stamps (written_since)
+    vram_wepoch++;
+}
 
 int wiiu_texture_scene(u32 tcw_full, u32 tsp_full, u32 scene_seq, GX2Texture *table, u32 *n, u32 max,
                        WiiuTexInval *inv, u32 *n_inv, u32 inv_max)
