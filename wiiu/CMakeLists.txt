@@ -35,6 +35,17 @@ foreach(name blit geo)
 endforeach()
 
 add_executable(nulldc ${SOURCES} ${WIIU_SOURCES} ${PICKER_SOURCES} ${SHADER_SOURCES})
+# .chd discs: libchdr (third_party/libchdr, BSD-3; its LZMA, miniz and zstd decoders inside), static, no tests
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(CHDR_WANT_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(${ROOT}/third_party/libchdr ${CMAKE_CURRENT_BINARY_DIR}/libchdr EXCLUDE_FROM_ALL)
+# its deps ask for position-independent code, which elf2rpl can't relocate (R_PPC 18/23): plain code for the RPX
+foreach(t chdr-static chdr-lzma miniz zstd)
+    if(TARGET ${t})
+        set_target_properties(${t} PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+    endif()
+endforeach()
+target_link_libraries(nulldc chdr-static)
 target_include_directories(nulldc BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat ${ROOT} ${ROOT}/wii ${ROOT}/plugs/drkPvr)
 target_compile_definitions(nulldc PRIVATE _WII _PPC RELEASE)
 set(COMMON_FLAGS -O2 -fno-strict-aliasing -fsingle-precision-constant -fomit-frame-pointer -ffast-math

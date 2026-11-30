@@ -3,6 +3,10 @@
 #include <stdlib.h> // malloc, for the DISC BULK READ staging buffer
 #include <errno.h>
 #include <strings.h> // strcasecmp, strncasecmp (CUE sheets)
+#ifdef __WIIU__
+#include <libchdr/chd.h> // CHD discs (third_party/libchdr, in the Wii U build)
+#include <libchdr/cdrom.h> // CD_FRAME_SIZE
+#endif
 
 // This is defined in main.cpp
 extern "C" int get_debug_loop();
@@ -41,6 +45,10 @@ int g_disc_files = 0;
 struct file_TrackInfo;
 static FILE* iso_file(file_TrackInfo* t);
 
+#ifdef __WIIU__
+static bool chd_read_frame(u32 frame, u8* out, u32 bytes, bool swap);
+static void chd_close_disc();
+#endif
 struct file_TrackInfo
 {
 	FILE* f;        // open now (with a limit, only while it is among the most recently read)
@@ -51,9 +59,29 @@ struct file_TrackInfo
 	u32 SectorSize;
 	u32 ctrl;
 	s32 offset;
+	// CHD discs (load_chd): the track's sectors are frames of the CHD instead of a file (f stays 0, so the read-ahead
+	// cache and the bulk reads leave it to this function). chd_frame0 is the frame of sector FAD; audio is swapped.
+	bool chd;
+	u32 chd_frame0, chd_frames;
+	bool chd_swap;
 
 	bool ReadSector(u8 * buff,u32 sector,u32 secsz)
 	{
+#ifdef __WIIU__
+		if (sector>=FAD && chd)
+		{
+			u8* ptr=isotemshit;
+			const u32 rel=sector-FAD;
+			if (rel>=chd_frames || !chd_read_frame(chd_frame0+rel,ptr,SectorSize,chd_swap))
+				memset(ptr,0,SectorSize);
+			ConvertSector(ptr,buff,SectorSize,secsz,sector);
+			if (sector==45000)
+				PatchRegion_0(buff,secsz);
+			if (sector==45006)
+				PatchRegion_6(buff,secsz);
+			return true;
+		}
+#endif
 		if (sector>=FAD)
 		{
 			FILE* f=iso_file(this);
@@ -470,16 +498,16 @@ bool load_gdi(char* file_)
 	return iso_finish_toc();
 }
 
-// One track of the table: its file (path), first sector (FADS, from the disc's start), CTRL (4 data, 0 audio), sector
-// size and the byte offset in the file where sector FADS starts. Returns -1 for a track with no file (SSIZE 0), 0 if
-// its file is missing, 1 if found.
+// One track of the table: its file (path; null when the sectors come from elsewhere, a CHD), first sector (FADS,
+// from the disc's start), CTRL (4 data, 0 audio), sector size and the byte offset in the file where sector FADS starts.
+// Returns -1 for a track with no file (SSIZE 0 or no path), 0 if its file is missing, 1 if found.
 static int iso_add_track(u32 i, const char* path, u32 FADS, u32 CTRL, u32 SSIZE, s32 OFFSET)
 {
 	iso_tracks[i].f=0;
 	iso_tracks[i].present=false;
 	iso_tracks[i].path[0]=0;
 	int st=-1;
-	if (SSIZE!=0)
+	if (SSIZE!=0 && path)
 	{
 		snprintf(iso_tracks[i].path,sizeof(iso_tracks[i].path),"%s",path);
 		st=0;
@@ -508,6 +536,7 @@ static int iso_add_track(u32 i, const char* path, u32 FADS, u32 CTRL, u32 SSIZE,
 	iso_tracks[i].offset=OFFSET;
 	iso_tracks[i].SectorSize=SSIZE;
 	iso_tracks[i].ctrl=CTRL;
+	iso_tracks[i].chd=false;
 
 	gdi_toc.tracks[i].Addr=0;
 	gdi_toc.tracks[i].Control=CTRL;
@@ -684,6 +713,142 @@ static bool load_cue(char* file_)
 	return iso_finish_toc();
 }
 
+#ifdef __WIIU__
+// CHD (MAME's compressed hunks of data, read with libchdr). A CD/GD CHD stores the disc as frames of 2352 data bytes
+// plus 96 subcode bytes, a whole number of frames per hunk, the tracks one after another, each track's frames rounded
+// up to a multiple of 4 in storage. In GD-ROM metadata (CHGD tags, as chdman writes them) a track's FRAMES is the
+// whole span it covers in the disc's numbering, up to the next track, so the tracks' first sectors are the running sum
+// of FRAMES: track 2's span reaches 45000, where track 3 starts the high-density area. PAD is the filler at the end
+// of that span; it is stored like the rest. A pregap marked as stored (PGTYPE starting with V) sits before the track's
+// first sector. Older CHDs whose track 3 doesn't land on 45000 by that sum get it put there.
+// CD audio is stored big-endian in a CHD; the reader returns it little-endian, as a .bin holds it.
+// Checked against Redump .bin files (chdman 0.251 createcd from the .cue): every track's sectors identical.
+static chd_file* chd_disc=nullptr;
+static u8* chd_hunk=nullptr;
+static u32 chd_hunk_bytes=0, chd_hunk_frames=0, chd_hunk_cached=0xFFFFFFFF;
+
+static bool chd_read_frame(u32 frame, u8* out, u32 bytes, bool swap)
+{
+	if (!chd_disc || !chd_hunk_frames)
+		return false;
+	const u32 hunk=frame/chd_hunk_frames;
+	if (hunk!=chd_hunk_cached)
+	{
+		if (chd_read(chd_disc,hunk,chd_hunk)!=CHDERR_NONE)
+		{
+			chd_hunk_cached=0xFFFFFFFF;
+			return false;
+		}
+		chd_hunk_cached=hunk;
+	}
+	const u8* src=chd_hunk+(frame%chd_hunk_frames)*CD_FRAME_SIZE;
+	if (swap)
+	{
+		for (u32 i=0;i+1<bytes;i+=2)
+		{
+			out[i]=src[i+1];
+			out[i+1]=src[i];
+		}
+	}
+	else
+		memcpy(out,src,bytes);
+	return true;
+}
+
+static void chd_close_disc()
+{
+	if (chd_disc)
+		chd_close(chd_disc);
+	chd_disc=nullptr;
+	free(chd_hunk);
+	chd_hunk=nullptr;
+	chd_hunk_cached=0xFFFFFFFF;
+}
+
+static bool load_chd(char* file)
+{
+	chd_close_disc();
+	iso_close_all();   // a disc swap: the old disc's files
+	memset(&gdi_toc,0xFFFFFFFF,sizeof(gdi_toc));
+	memset(&gdi_ses,0xFFFFFFFF,sizeof(gdi_ses));
+	chd_error err=chd_open(file,CHD_OPEN_READ,nullptr,&chd_disc);
+	if (err!=CHDERR_NONE)
+	{
+		printf("CHD : %s: %s\n",file,chd_error_string(err));
+		chd_disc=nullptr;
+		return false;
+	}
+	const chd_header* h=chd_get_header(chd_disc);
+	chd_hunk_bytes=h->hunkbytes;
+	chd_hunk_frames=chd_hunk_bytes/CD_FRAME_SIZE;
+	if (!chd_hunk_frames || chd_hunk_frames*CD_FRAME_SIZE!=chd_hunk_bytes || !(chd_hunk=(u8*)malloc(chd_hunk_bytes)))
+	{
+		printf("CHD : not a CD image (hunk %u bytes)\n",chd_hunk_bytes);
+		chd_close_disc();
+		return false;
+	}
+
+	u32 frame=0;     // CHD frame where the next track's stored data starts
+	u32 sector=0;    // disc sector where the next track's span starts
+	iso_tc=0;
+	for (u32 idx=0;idx<99;idx++)
+	{
+		char meta[256];
+		u32 len=0;
+		if (chd_get_metadata(chd_disc,GDROM_TRACK_METADATA_TAG,idx,meta,sizeof(meta)-1,&len,nullptr,nullptr)!=CHDERR_NONE)
+			break;
+		meta[len<sizeof(meta) ? len : sizeof(meta)-1]=0;
+		int tn=0,frames=0,pad=0,pregap=0,postgap=0;
+		char type[32]="",sub[32]="",pgtype[32]="",pgsub[32]="";
+		if (sscanf(meta,GDROM_TRACK_METADATA_FORMAT,&tn,type,sub,&frames,&pad,&pregap,pgtype,pgsub,&postgap)!=9 ||
+		    tn!=(int)iso_tc+1 || frames<=0 || pregap<0 || pregap>frames || postgap<0)
+		{
+			printf("CHD : bad track metadata '%s'\n",meta);
+			chd_close_disc();
+			iso_tc=0;
+			return false;
+		}
+		u32 ssize,ctrl;
+		if (!strcmp(type,"AUDIO"))                                     { ssize=2352; ctrl=0; }
+		else if (!strcmp(type,"MODE1_RAW") || !strcmp(type,"MODE2_RAW")) { ssize=2352; ctrl=4; }
+		else if (!strcmp(type,"MODE1"))                                 { ssize=2048; ctrl=4; }
+		else if (!strcmp(type,"MODE2"))                                 { ssize=2336; ctrl=4; }
+		else
+		{
+			printf("CHD : track %d type %s not supported\n",tn,type);
+			chd_close_disc();
+			iso_tc=0;
+			return false;
+		}
+		if (tn==3 && sector!=45000)
+			sector=45000;   // the high-density area, for CHDs whose track 2 span doesn't reach it
+		const u32 stored_pg=pgtype[0]=='V' ? (u32)pregap : 0;
+		const u32 lba=sector+(u32)pregap;
+		iso_add_track(iso_tc,nullptr,lba,ctrl,ssize,0);
+		file_TrackInfo& t=iso_tracks[iso_tc];
+		t.chd=true;
+		t.chd_frame0=frame+stored_pg;
+		t.chd_frames=(u32)frames-stored_pg;
+		t.chd_swap=ctrl==0;
+		printf("CHD : track %d at %u, %s, %u frames from frame %u\n",tn,lba,type,t.chd_frames,t.chd_frame0);
+		iso_tc++;
+		frame+=(u32)frames+((4-(u32)frames%4)%4);
+		sector+=(u32)frames+((u32)pregap-stored_pg)+(u32)postgap;
+	}
+	if (iso_tc<3 || iso_tracks[2].FAD!=45000)
+	{
+		printf("CHD : not a GD-ROM (%u GD tracks)\n",iso_tc);
+		chd_close_disc();
+		iso_tc=0;
+		return false;
+	}
+	printf("\nCHD : %u tracks, %u frames a hunk\n",iso_tc,chd_hunk_frames);
+	const bool ok=iso_finish_toc();
+	gdi_sd_leadout=gdi_toc.tracks[1].FAD+iso_tracks[1].chd_frames;   // track 2's end, as the GDI path measures it
+	return ok;
+}
+#endif
+
 bool iso_init(char* file)
 {
 	size_t len=strlen(file);
@@ -695,6 +860,10 @@ bool iso_init(char* file)
 		}
 		if (strcasecmp(&file[len-4],".cue")==0)
 			return load_cue(file);
+#ifdef __WIIU__
+		if (strcasecmp(&file[len-4],".chd")==0)
+			return load_chd(file);
+#endif
 	}
 	return false;
 }
@@ -702,5 +871,8 @@ bool iso_init(char* file)
 void iso_term()
 {
 	iso_close_all();
+#ifdef __WIIU__
+	chd_close_disc();
+#endif
 }
 

@@ -981,7 +981,7 @@ static void setup(const char *home)
     data_dir = home;
     while (data_dir.size() > 1 && data_dir.back() == '/')
         data_dir.pop_back();
-    static const char *const exts[] = { "gdi", "cue", "cdi", "mds", "elf", nullptr };
+    static const char *const exts[] = { "gdi", "cue", "chd", "cdi", "mds", "elf", nullptr };
     static const char *const skip[] = { "data", nullptr };
     static const picker_entry extras[] = { { "Dreamcast menu (no disc): memory cards, settings", "" } };
     static picker_cfg cfg;

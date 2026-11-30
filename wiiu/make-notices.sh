@@ -22,6 +22,10 @@ the following software and font, each under its own license, reproduced below.
 
   wut (Wii U toolchain) ..... zlib license
   Roboto font ............... SIL Open Font License 1.1
+  libchdr (CHD discs) ....... BSD 3-clause
+    LZMA SDK ................ public domain
+    miniz ................... public domain (Unlicense)
+    Zstandard ............... BSD 3-clause
 
 The GX2 shaders were compiled with CafeGLSL, a build tool; none of it is in the app.
 EOF
@@ -34,5 +38,9 @@ add() {   # add NAME FILE
 
 add "wut"         "$HERE/licenses/wut-LICENSE.txt"
 add "Roboto font" "$HERE/licenses/Roboto-OFL.txt"
+add "libchdr"     "$ROOT/third_party/libchdr/LICENSE.txt"
+add "LZMA SDK (in libchdr)"  "$ROOT/third_party/libchdr/deps/lzma-26.02/LICENSE"
+add "Zstandard (in libchdr)" "$HERE/licenses/zstd-LICENSE.txt"
+printf '\n\nminiz (in libchdr) is released into the public domain (the Unlicense, at the end of\nthird_party/libchdr/deps/miniz-3.1.2/miniz.h).\n' >> "$N"
 
 echo "notices: $OUT/LICENSE-nullDC4Wii.txt $N"
