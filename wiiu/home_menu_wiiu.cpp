@@ -623,12 +623,13 @@ static int run_menu()
     printf("[home] menu open\n");
     wiiu_emu_pause(true);
     wiiu_rumble_stop();
+    const std::string menu_title = "nullDC  |  " + wiiu_game_name(selectedFilePath);
     int sel = 0, result = ROW_RESUME;
     for (;;)
     {
         bool home = false;
         const int r = run_page(px, w, h, (int)rows.size(), sel, [&](uint32_t *p, int s) {
-            wiiu_menu_draw(p, "nullDC", labels.data(), (int)labels.size(), s, rows[s].help);
+            wiiu_menu_draw(p, menu_title.c_str(), labels.data(), (int)labels.size(), s, rows[s].help);
         }, &home);
         const int id = r < 0 ? ROW_RESUME : rows[r].id;
         if (id == ROW_GAME_SETTINGS || id == ROW_ALL_SETTINGS)

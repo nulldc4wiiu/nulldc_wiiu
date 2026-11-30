@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 
 #define MAX_ITEMS 1024
-#define MAX_KEYS 32
+#define MAX_KEYS 64
 
 typedef struct {
     char *name, *path;
@@ -336,6 +336,27 @@ const picker_entry *picker_core_entry(int i)
 
 void picker_core_set_visible(int rows) { g_view.visible = rows > 0 ? rows : 1; }
 
+void picker_core_select_name(const char *name)
+{
+    int i;
+    if (!name || !*name)
+        return;
+    for (i = 0; i < g_count; i++) {
+        if (!strcasecmp(g_items[i].name, name)) {
+            g_view.sel = i;
+            if (g_view.sel < g_view.top)
+                g_view.top = g_view.sel;
+            else if (g_view.sel >= g_view.top + g_view.visible)
+                g_view.top = g_view.sel - g_view.visible / 2;
+            if (g_view.top > g_count - g_view.visible)
+                g_view.top = g_count - g_view.visible;
+            if (g_view.top < 0)
+                g_view.top = 0;
+            return;
+        }
+    }
+}
+
 int picker_core_input(unsigned b, unsigned ms)
 {
     const unsigned pressed = b & ~g_last;
@@ -361,7 +382,13 @@ int picker_core_input(unsigned b, unsigned ms)
             g_view.opt_sel = (g_view.opt_sel + n - 1) % n;
         else if (n && (pressed & PICKER_BTN_DOWN))
             g_view.opt_sel = (g_view.opt_sel + 1) % n;
-        else if (n && (pressed & PICKER_BTN_ACCEPT)) {
+        else if (n && (pressed & PICKER_BTN_PAGE_UP)) {
+            g_view.opt_sel -= 5;
+            if (g_view.opt_sel < 0) g_view.opt_sel = 0;
+        } else if (n && (pressed & PICKER_BTN_PAGE_DOWN)) {
+            g_view.opt_sel += 5;
+            if (g_view.opt_sel >= n) g_view.opt_sel = n - 1;
+        } else if (n && (pressed & PICKER_BTN_ACCEPT)) {
             const int i = g_view.opt_sel;
             g_opt[i] = (g_opt[i] + 1) % g_cfg->options[i].n_values;
             save_option(i);
@@ -392,6 +419,19 @@ int picker_core_input(unsigned b, unsigned ms)
     }
     if (g_count == 0)
         return PICKER_NONE;
+
+    /* page up/down with L/R */
+    if (pressed & (PICKER_BTN_PAGE_UP | PICKER_BTN_PAGE_DOWN)) {
+        const int step = g_view.visible > 1 ? g_view.visible : 1;
+        if (pressed & PICKER_BTN_PAGE_UP)
+            g_view.sel = g_view.sel > step ? g_view.sel - step : 0;
+        else
+            g_view.sel = g_view.sel + step < g_count ? g_view.sel + step : g_count - 1;
+        if (g_view.sel < g_view.top)
+            g_view.top = g_view.sel;
+        if (g_view.sel >= g_view.top + g_view.visible)
+            g_view.top = g_view.sel - g_view.visible + 1;
+    }
 
     /* up/down: a step on the press, then repeats after 400 ms every 80 ms */
     if (pressed & (PICKER_BTN_UP | PICKER_BTN_DOWN)) {

@@ -18,7 +18,7 @@
 #include "font_roboto.h"
 #include "picker/picker_core.h"
 
-#define NULLDC_WIIU_VERSION "v0.800-U2"   // this Wii U release (upstream alpha 0.800); README-WiiU.md
+#define NULLDC_WIIU_VERSION "v0.800-U2.3"   // this Wii U release (upstream alpha 0.800); README-WiiU.md
 
 void wiiu_gx2_show_ui(const u32 *px, u32 w, u32 h);
 void wiiu_gx2_hide_ui();
@@ -26,8 +26,15 @@ void wiiu_gx2_frame();
 bool wiiu_app_running();   // main_wiiu.cpp
 extern "C" int wiiu_pad_shift;   // ogc_compat.cpp
 
+static bool s_bios_ok = false;
+static std::string settings_home;
+std::string wiiu_game_settings_path(const char *game_path);
+static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_vga, char *out_region, size_t rsz);
+
 namespace
 {
+int s_battery = -1;   // GamePad battery level (0: charging, 1..6: level)
+
 // the core's buttons, as a set over all controllers
 u32 read_buttons()
 {
@@ -41,6 +48,7 @@ u32 read_buttons()
     {
         s_vs = vs;
         s_have_vs = true;
+        s_battery = vs.battery;
     }
     else if (s_have_vs)
     {
@@ -66,6 +74,10 @@ u32 read_buttons()
             b |= PICKER_BTN_OPTIONS;
         else if (active & VPAD_BUTTON_Y)
             b |= PICKER_BTN_HELP;
+        else if (active & (VPAD_BUTTON_L | VPAD_BUTTON_ZL))
+            b |= PICKER_BTN_PAGE_UP;
+        else if (active & (VPAD_BUTTON_R | VPAD_BUTTON_ZR))
+            b |= PICKER_BTN_PAGE_DOWN;
         else
         {
             if ((active & VPAD_BUTTON_UP) || s_stick_dir == -1)
@@ -84,7 +96,7 @@ u32 read_buttons()
         if (!p.connected)
             continue;
         // libogc bits: Wii Remote up 0x0800, down 0x0400, A 0x0008, 1 0x0002, plus 0x1000, minus 0x0010;
-        // Classic/Pro up 0x0001, down 0x4000, A 0x0010, Y 0x0020, X 0x0008, plus 0x0400, minus 0x1000; Wii Remote 2 0x0001
+        // Classic/Pro up 0x0001, down 0x4000, A 0x0010, Y 0x0020, X 0x0008, L 0x2000, ZL 0x0080, R 0x0200, ZR 0x0004
         const bool classic = p.ext == 2;
         if ((p.core & 0x0800) || (classic && (p.exp & 0x0001)) || p.ly > 0.6f)
             b |= PICKER_BTN_UP;
@@ -98,21 +110,55 @@ u32 read_buttons()
             b |= PICKER_BTN_OPTIONS;
         if ((p.core & 0x0004) || (classic && (p.exp & 0x0040)))   // B: Wii Remote 0x0004, Classic/Pro 0x0040
             b |= PICKER_BTN_BACK;
+        if (classic && (p.exp & 0x2080))
+            b |= PICKER_BTN_PAGE_UP;
+        if (classic && (p.exp & 0x0204))
+            b |= PICKER_BTN_PAGE_DOWN;
         if (((p.core & 0x1010) == 0x1010) || (classic && (p.exp & 0x1400) == 0x1400))
             b |= PICKER_BTN_QUIT_COMBO;
     }
     return b;
 }
 
-const u32 W = 960, H = 720, MARGIN = 28;   // shown 4:3; Roboto from font_roboto.h (make_font.py)
-const u32 BG = 0x102040FF, FG = 0xE0E0E0FF, HILITE = 0xFFE060FF, DIM = 0x9090A0FF;
-const u32 ROW_SEL = 0x1E3A6EFF, LINE_COL = 0x2A4A80FF, WARN_COL = 0xFF8040FF;
+const u32 W = 960, H = 720, MARGIN = 24;   // shown 4:3; Roboto from font_roboto.h (make_font.py)
+
+// Dreamcast Midnight palette (RGBA8888)
+const u32 BG            = 0x0B1324FF;
+const u32 BG_BAR        = 0x070D19FF;
+const u32 CARD_BG       = 0x13203BFF;
+const u32 CARD_ALT      = 0x182849FF;
+const u32 CARD_BORDER   = 0x243A66FF;
+const u32 ROW_SEL       = 0x1E3768FF;
+const u32 ACCENT_BLUE   = 0x2B7DE9FF;
+const u32 ACCENT_ORANGE = 0xF26522FF;
+const u32 FG            = 0xE6EEF8FF;
+const u32 HILITE        = 0xFFFFFFFF;
+const u32 DIM           = 0x8EA2C2FF;
+const u32 WARN_COL      = 0xFF7043FF;
+const u32 WARN_BG       = 0x3A1A1AFF;
+const u32 OK_COL        = 0x4ADE80FF;
+const u32 OK_BG         = 0x133326FF;
+const u32 BADGE_BG      = 0x1C3058FF;
 
 void fill_rect(u32 *px, u32 rx, u32 ry, u32 rw, u32 rh, u32 color)
 {
-    for (u32 y = ry; y < ry + rh && y < H; y++)
-        for (u32 x = rx; x < rx + rw && x < W; x++)
+    if (rx >= W || ry >= H)
+        return;
+    const u32 x1 = (rx + rw < W) ? (rx + rw) : W;
+    const u32 y1 = (ry + rh < H) ? (ry + rh) : H;
+    for (u32 y = ry; y < y1; y++)
+        for (u32 x = rx; x < x1; x++)
             px[y * W + x] = color;
+}
+
+void draw_border(u32 *px, u32 rx, u32 ry, u32 rw, u32 rh, u32 t, u32 color)
+{
+    if (rw < t * 2 || rh < t * 2)
+        return;
+    fill_rect(px, rx, ry, rw, t, color);
+    fill_rect(px, rx, ry + rh - t, rw, t, color);
+    fill_rect(px, rx, ry, t, rh, color);
+    fill_rect(px, rx + rw - t, ry, t, rh, color);
 }
 
 u32 text_width(const char *s)
@@ -123,48 +169,63 @@ u32 text_width(const char *s)
     return w;
 }
 
-// one line at pixel x, on text row `row`; cut off at the right margin
-void text(u32 *px, u32 x, u32 row, const char *s, u32 color)
+// draws a single line at exact pixel (x, y_px), clipping cleanly with "..." if wider than max_x
+void text_px(u32 *px, u32 x, u32 y_px, u32 max_x, const char *s, u32 color)
 {
-    const u32 top = row * FONT_LINE, cr = color >> 24, cg = (color >> 16) & 255, cb = (color >> 8) & 255;
-    for (; *s; s++)
-    {
-        if (*s < 32 || *s >= 127)
-            continue;
-        const FontGlyph &g = font_glyphs[*s - 32];
-        if (x + g.advance > W - MARGIN)
-            break;
-        const unsigned char *a = &font_alpha[g.offset];
-        for (int y = 0; y < g.h; y++)
-            for (int i = 0; i < g.w; i++)
-            {
-                const u32 c = *a++;
-                const int dx = (int)x + g.x + i, dy = (int)top + g.y + y;
-                if (!c || dx < 0 || dy < 0 || dx >= (int)W || dy >= (int)H)
-                    continue;
-                u32 &d = px[dy * W + dx];
-                const u32 dr = d >> 24, dg = (d >> 16) & 255, db = (d >> 8) & 255;
-                d = (dr + (cr - dr) * c / 255) << 24 | (dg + (cg - dg) * c / 255) << 16 | (db + (cb - db) * c / 255) << 8 | 255;
-            }
-        x += g.advance;
-    }
+    if (!s || x >= max_x)
+        return;
+    const u32 avail = max_x - x;
+    const u32 full_w = text_width(s);
+    const bool trunc = full_w > avail;
+    const u32 ell_w = text_width("...");
+    const u32 limit = trunc ? (max_x > ell_w ? max_x - ell_w : x) : max_x;
+    const u32 cr = color >> 24, cg = (color >> 16) & 255, cb = (color >> 8) & 255;
+
+    auto draw_str = [&](const char *str, u32 lim) {
+        for (; *str; str++)
+        {
+            if (*str < 32 || *str >= 127)
+                continue;
+            const FontGlyph &g = font_glyphs[*str - 32];
+            if (x + g.advance > lim)
+                break;
+            const unsigned char *a = &font_alpha[g.offset];
+            for (int y = 0; y < g.h; y++)
+                for (int i = 0; i < g.w; i++)
+                {
+                    const u32 c = *a++;
+                    const int dx = (int)x + g.x + i, dy = (int)y_px + g.y + y;
+                    if (!c || dx < 0 || dy < 0 || dx >= (int)W || dy >= (int)H)
+                        continue;
+                    u32 &d = px[dy * W + dx];
+                    const u32 dr = d >> 24, dg = (d >> 16) & 255, db = (d >> 8) & 255;
+                    d = (dr + (cr - dr) * c / 255) << 24 | (dg + (cg - dg) * c / 255) << 16 |
+                        (db + (cb - db) * c / 255) << 8 | 255;
+                }
+            x += g.advance;
+        }
+    };
+
+    draw_str(s, limit);
+    if (trunc && x + ell_w <= max_x)
+        draw_str("...", max_x);
 }
 
-// a long line over as many rows as it takes (paths), returns the rows used
-u32 text_wrapped(u32 *px, u32 x, u32 row, const char *s, u32 color)
+// wraps text inside a pixel box, returning the number of lines drawn
+u32 text_wrapped_box(u32 *px, u32 x, u32 y_px, u32 max_w, u32 max_lines, const char *s, u32 color, u32 line_h = FONT_LINE)
 {
-    const u32 width = W - MARGIN - x;
+    if (!s || !*s || max_lines == 0)
+        return 0;
     u32 rows = 0;
     std::string rest = s;
     do
     {
-        // the most that fits, back to the last space; mid-word when a word (a path) is longer than the row
         size_t n = 0, space = 0;
         u32 w = 0;
         while (n < rest.size())
         {
             const u32 adv = rest[n] >= 32 && rest[n] < 127 ? font_glyphs[rest[n] - 32].advance : 0;
-            if (w + adv > width)
+            if (w + adv > max_w)
                 break;
             w += adv;
             if (rest[n] == ' ')
@@ -175,12 +236,125 @@ u32 text_wrapped(u32 *px, u32 x, u32 row, const char *s, u32 color)
             n = space;
         if (!n)
             n = 1;
-        text(px, x, row + rows++, rest.substr(0, n).c_str(), color);
+        if (rows + 1 == max_lines && n < rest.size())
+        {
+            text_px(px, x, y_px + rows * line_h, x + max_w, rest.c_str(), color);
+            rows++;
+            break;
+        }
+        text_px(px, x, y_px + rows * line_h, x + max_w, rest.substr(0, n).c_str(), color);
+        rows++;
         rest.erase(0, n);
         while (!rest.empty() && rest[0] == ' ')
             rest.erase(0, 1);
-    } while (!rest.empty());
+    } while (!rest.empty() && rows < max_lines);
     return rows;
+}
+
+u32 draw_badge(u32 *px, u32 x, u32 y_px, const char *label, u32 bg_col, u32 fg_col)
+{
+    const u32 tw = text_width(label);
+    const u32 pad_x = 10;
+    const u32 bw = tw + pad_x * 2;
+    const u32 bh = FONT_LINE + 2;
+    fill_rect(px, x, y_px, bw, bh, bg_col);
+    draw_border(px, x, y_px, bw, bh, 1, CARD_BORDER);
+    text_px(px, x + pad_x, y_px + 1, x + bw - pad_x + 2, label, fg_col);
+    return bw;
+}
+
+void draw_battery(u32 *px, u32 x, u32 y)
+{
+    if (s_battery < 0)
+        return;
+    const u32 bw = 34, bh = 18;
+    draw_border(px, x, y, bw, bh, 2, DIM);
+    fill_rect(px, x + bw, y + 5, 3, 8, DIM);
+    if (s_battery == 0)
+    {
+        fill_rect(px, x + 4, y + 4, bw - 8, bh - 8, ACCENT_BLUE);
+        return;
+    }
+    const int lvl = s_battery > 6 ? 6 : s_battery;
+    const u32 fill_w = (u32)((bw - 8) * lvl / 6);
+    const u32 col = lvl <= 2 ? WARN_COL : OK_COL;
+    if (fill_w > 0)
+        fill_rect(px, x + 4, y + 4, fill_w, bh - 8, col);
+}
+
+void draw_scrollbar(u32 *px, u32 x, u32 y, u32 h, int top, int vis, int total)
+{
+    if (total <= vis || vis <= 0)
+        return;
+    fill_rect(px, x, y, 5, h, BG_BAR);
+    u32 th = (u32)((h * vis) / total);
+    if (th < 24) th = 24;
+    const u32 max_top = (u32)(total - vis);
+    const u32 ty = y + (max_top ? (u32)(((h - th) * top) / max_top) : 0);
+    fill_rect(px, x, ty, 5, th, ACCENT_BLUE);
+}
+
+struct GameMeta
+{
+    int sel;
+    std::string path;
+    std::string ext;
+    bool is_bios;
+    bool multidisc;
+    bool has_cfg;
+    bool has_ipbin;
+    bool wince;
+    bool vga_ok;
+    char region[24];
+};
+GameMeta s_meta = { -1, "", "", false, false, false, false, false, true, "" };
+
+void refresh_meta(int sel, const picker_entry *e)
+{
+    if (!e)
+        return;
+    if (s_meta.sel == sel && s_meta.path == e->path)
+        return;
+    s_meta.sel = sel;
+    s_meta.path = e->path;
+    s_meta.is_bios = (e->path[0] == 0);
+    s_meta.multidisc = (!s_meta.is_bios && strstr(e->path, " (Disc ") != nullptr);
+    s_meta.has_cfg = false;
+    s_meta.has_ipbin = false;
+    s_meta.wince = false;
+    s_meta.vga_ok = true;
+    s_meta.region[0] = 0;
+
+    if (s_meta.is_bios)
+    {
+        s_meta.ext = "BIOS";
+        return;
+    }
+    const char *dot = strrchr(e->path, '.');
+    if (dot && dot[1])
+    {
+        s_meta.ext = dot + 1;
+        for (char &c : s_meta.ext)
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    }
+    else
+        s_meta.ext = "DISC";
+
+    if (FILE *cf = fopen(wiiu_game_settings_path(e->path).c_str(), "rb"))
+    {
+        fclose(cf);
+        s_meta.has_cfg = true;
+    }
+    if (s_meta.ext == "GDI")
+        s_meta.has_ipbin = inspect_gdi_header(e->path, &s_meta.wince, &s_meta.vga_ok, s_meta.region, sizeof(s_meta.region));
+}
+
+int picker_list_rows()
+{
+    const u32 list_h = 584 - 16;
+    const u32 row_h = FONT_LINE + 10;
+    const int rows = (int)(list_h / row_h);
+    return rows > 4 ? rows : 4;
 }
 
 int options_count();
@@ -189,16 +363,49 @@ const char *option_help(int i);
 
 void draw_header_status(u32 *px)
 {
-    text(px, MARGIN, 1, "nullDC for Wii U  " NULLDC_WIIU_VERSION, HILITE);
+    fill_rect(px, 0, 0, W, 56, BG_BAR);
+    fill_rect(px, 0, 54, W, 2, ACCENT_BLUE);
+    // Dreamcast orange accent stripe on the left
+    fill_rect(px, MARGIN, 14, 6, 28, ACCENT_ORANGE);
+    text_px(px, MARGIN + 16, 12, 520, "nullDC for Wii U", HILITE);
+    const u32 tw = text_width("nullDC for Wii U");
+    draw_badge(px, MARGIN + 26 + tw, 11, NULLDC_WIIU_VERSION, BADGE_BG, ACCENT_ORANGE);
+
+    // Right side: clock + GamePad battery + VMU/Lightgun state
+    OSCalendarTime ct;
+    OSTicksToCalendarTime(OSGetTime(), &ct);
+    char clk[16];
+    snprintf(clk, sizeof(clk), "%02d:%02d", ct.tm_hour, ct.tm_min);
+    const u32 clk_w = text_width(clk);
+    u32 rx = W - MARGIN - clk_w;
+    text_px(px, rx, 12, W - MARGIN, clk, HILITE);
+
+    if (s_battery >= 0)
+    {
+        rx -= 50;
+        draw_battery(px, rx, 19);
+    }
+
     const bool lgun = picker_core_option(1) == 1;
     const int vmu = picker_core_option(15);
-    const char *status = lgun ? "[!] FORCE LIGHT GUN ON" :
-                         (vmu == 2 ? "VMU: GamePad Dedicated" :
-                          vmu == 1 ? "VMU: GamePad Corner" : "VMU: Off");
-    const u32 sw = text_width(status);
-    if (sw + MARGIN < W)
-        text(px, W - MARGIN - sw, 1, status, lgun ? WARN_COL : DIM);
-    fill_rect(px, MARGIN, 2 * FONT_LINE - 6, W - MARGIN * 2, 2, LINE_COL);
+    const char *status = lgun ? "LIGHT GUN ON" :
+                         (vmu == 2 ? "VMU: GamePad" :
+                          vmu == 1 ? "VMU: Corner" : "VMU: Off");
+    const u32 sw = text_width(status) + 20;
+    if (rx > sw + 340)
+        draw_badge(px, rx - sw - 14, 11, status, lgun ? WARN_BG : CARD_BG, lgun ? WARN_COL : DIM);
+}
+
+void draw_footer(u32 *px, const char *left_hint, const char *right_text)
+{
+    fill_rect(px, 0, H - 48, W, 48, BG_BAR);
+    fill_rect(px, 0, H - 48, W, 1, CARD_BORDER);
+    text_px(px, MARGIN, H - 40, W - 180, left_hint, DIM);
+    if (right_text && *right_text)
+    {
+        const u32 rw = text_width(right_text);
+        text_px(px, W - MARGIN - rw, H - 40, W - MARGIN, right_text, HILITE);
+    }
 }
 
 void draw(u32 *px)
@@ -207,75 +414,203 @@ void draw(u32 *px)
     for (u32 i = 0; i < W * H; i++)
         px[i] = BG;
     draw_header_status(px);
+
     if (v.options)
     {
-        text(px, MARGIN, 2, "Options   (A / Left-Right: change   B: back to games)", DIM);
+        const u32 card_x = MARGIN, card_y = 68, card_w = W - MARGIN * 2, card_h = 468;
+        fill_rect(px, card_x, card_y, card_w, card_h, CARD_BG);
+        draw_border(px, card_x, card_y, card_w, card_h, 1, CARD_BORDER);
+
         const int n = options_count();
-        const int max_vis = 11;
+        const u32 row_h = FONT_LINE + 8;
+        const int max_vis = (int)((card_h - 16) / row_h);
         int top = v.opt_sel - max_vis / 2;
         if (top > n - max_vis) top = n - max_vis;
         if (top < 0) top = 0;
         const int vis = (n < max_vis) ? n : max_vis;
+
         for (int k = 0; k < vis; k++)
         {
             const int i = top + k;
-            const u32 r = 3 + k;
-            if (i == v.opt_sel)
-                fill_rect(px, MARGIN - 8, r * FONT_LINE + 4, W - (MARGIN - 8) * 2, FONT_LINE, ROW_SEL);
-            char line[80];
-            snprintf(line, sizeof(line), "%s%s: %s", i == v.opt_sel ? "> " : "   ", option_label(i),
-                     picker_core_option_value(i));
-            text(px, MARGIN, r, line, i == v.opt_sel ? HILITE : FG);
+            const u32 ry = card_y + 8 + (u32)k * row_h;
+            const bool is_sel = (i == v.opt_sel);
+            if (is_sel)
+            {
+                fill_rect(px, card_x + 8, ry, card_w - 26, row_h - 2, ROW_SEL);
+                fill_rect(px, card_x + 8, ry, 5, row_h - 2, ACCENT_ORANGE);
+            }
+            text_px(px, card_x + 24, ry + 3, card_x + card_w - 300, option_label(i), is_sel ? HILITE : FG);
+            const char *val = picker_core_option_value(i);
+            const u32 vw = text_width(val);
+            text_px(px, card_x + card_w - 30 - vw, ry + 3, card_x + card_w - 24, val, is_sel ? ACCENT_ORANGE : DIM);
         }
-        u32 row = 4 + vis;
-        fill_rect(px, MARGIN, row * FONT_LINE - 4, W - MARGIN * 2, 2, LINE_COL);
+        draw_scrollbar(px, card_x + card_w - 12, card_y + 8, card_h - 16, top, vis, n);
+
+        // Help card below options
+        const u32 hy = card_y + card_h + 12, hh = (H - 58) - hy;
+        fill_rect(px, card_x, hy, card_w, hh, CARD_ALT);
+        draw_border(px, card_x, hy, card_w, hh, 1, CARD_BORDER);
         if (option_help(v.opt_sel))
-            row += text_wrapped(px, MARGIN, row, option_help(v.opt_sel), FG);
+            text_wrapped_box(px, card_x + 16, hy + 10, card_w - 32, 3, option_help(v.opt_sel), FG);
+
+        char cnt[24];
+        snprintf(cnt, sizeof(cnt), "%d / %d", v.opt_sel + 1, n);
+        draw_footer(px, "A / Left-Right: Change   L/R: Jump   B / X: Back to Games", cnt);
     }
     else if (v.help)
     {
+        const u32 card_x = MARGIN, card_y = 68, card_w = W - MARGIN * 2, card_h = H - 128;
+        fill_rect(px, card_x, card_y, card_w, card_h, CARD_BG);
+        draw_border(px, card_x, card_y, card_w, card_h, 1, CARD_BORDER);
+
         const char *lines[16];
         const int n = picker_core_help_lines(lines, 16);
-        u32 row = 3;
-        for (int i = 0; i < n; i++)
-            row += text_wrapped(px, MARGIN, row, lines[i], i == 0 ? HILITE : FG) + (i == 0);
-        char foot[64];
+        u32 py = card_y + 18;
+        for (int i = 0; i < n && py + FONT_LINE < card_y + card_h - 12; i++)
+        {
+            const u32 col = (i == 0) ? ACCENT_ORANGE : (strstr(lines[i], "BIOS NOT FOUND") ? WARN_COL : FG);
+            const u32 used = text_wrapped_box(px, card_x + 20, py, card_w - 40, 4, lines[i], col);
+            py += used * FONT_LINE + (i == 0 ? 12 : 4);
+        }
+        char foot[64], pg[24];
         const int pages = picker_core_help_pages();
-        snprintf(foot, sizeof(foot), "%s%s", v.help < pages ? "Y: next page  " : "Y: back  ",
-                 v.count ? "A: list" : "A: quit");
-        text(px, MARGIN, row + 1, foot, DIM);
+        snprintf(foot, sizeof(foot), "%s   %s", v.help < pages ? "Y: Next Page" : "Y: Close Help",
+                 v.count ? "A: Back to Games" : "A: Quit");
+        snprintf(pg, sizeof(pg), "Page %d / %d", v.help, pages);
+        draw_footer(px, foot, pg);
     }
     else
     {
-        text(px, MARGIN, 2, "A: start   X: options   Y: help   hold + and -: quit", DIM);
+        // Two-column layout: Left = Game List, Right = Selected Game Info Card
+        const u32 lx = MARGIN, ly = 68, lw = 556, lh = 584;
+        const u32 rx = lx + lw + 16, ry = 68, rw = W - MARGIN - rx, rh = 584;
+
+        fill_rect(px, lx, ly, lw, lh, CARD_BG);
+        draw_border(px, lx, ly, lw, lh, 1, CARD_BORDER);
+
+        const u32 row_h = FONT_LINE + 10;
         for (int i = 0; i < v.visible && v.top + i < v.count; i++)
         {
             const int idx = v.top + i;
-            const u32 r = 4 + i;
-            if (idx == v.sel)
-                fill_rect(px, MARGIN - 8, r * FONT_LINE + 4, W - (MARGIN - 8) * 2, FONT_LINE, ROW_SEL);
-            char line[128];
-            snprintf(line, sizeof(line), "%s%.90s", idx == v.sel ? "> " : "   ", picker_core_entry(idx)->name);
-            text(px, MARGIN, r, line, idx == v.sel ? HILITE : FG);
+            const picker_entry *e = picker_core_entry(idx);
+            const u32 item_y = ly + 8 + (u32)i * row_h;
+            const bool is_sel = (idx == v.sel);
+            if (is_sel)
+            {
+                fill_rect(px, lx + 8, item_y, lw - 24, row_h - 3, ROW_SEL);
+                fill_rect(px, lx + 8, item_y, 5, row_h - 3, ACCENT_ORANGE);
+            }
+            // Small format label on the right of each row
+            const char *tag = (e->path[0] == 0) ? "BIOS" :
+                              (strrchr(e->path, '.') ? strrchr(e->path, '.') + 1 : "");
+            char up_tag[8] = "";
+            for (int k = 0; k < 4 && tag[k]; k++)
+                up_tag[k] = (tag[k] >= 'a' && tag[k] <= 'z') ? (char)(tag[k] - 'a' + 'A') : tag[k];
+            const u32 tag_w = text_width(up_tag);
+            const u32 name_max_x = lx + lw - 26 - (tag_w ? tag_w + 14 : 0);
+
+            text_px(px, lx + 22, item_y + 4, name_max_x, e->name, is_sel ? HILITE : FG);
+            if (up_tag[0])
+                text_px(px, lx + lw - 24 - tag_w, item_y + 4, lx + lw - 18, up_tag, is_sel ? ACCENT_ORANGE : DIM);
         }
+        draw_scrollbar(px, lx + lw - 11, ly + 8, lh - 16, v.top, v.visible, v.count);
+
+        // Right column: Selected Game Details
+        fill_rect(px, rx, ry, rw, rh, CARD_BG);
+        draw_border(px, rx, ry, rw, rh, 1, CARD_BORDER);
+
+        const picker_entry *sel_e = picker_core_entry(v.sel);
+        if (sel_e)
+        {
+            refresh_meta(v.sel, sel_e);
+
+            // Top art banner placeholder (ready for Phase 3 Box Art covers)
+            const u32 art_x = rx + 14, art_y = ry + 14, art_w = rw - 28, art_h = 136;
+            fill_rect(px, art_x, art_y, art_w, art_h, CARD_ALT);
+            draw_border(px, art_x, art_y, art_w, art_h, 1, CARD_BORDER);
+            fill_rect(px, art_x, art_y + art_h - 4, art_w, 4, s_meta.wince ? WARN_COL : ACCENT_ORANGE);
+            const char *hero = s_meta.is_bios ? "SEGA DREAMCAST" : s_meta.ext.c_str();
+            const u32 hw = text_width(hero);
+            text_px(px, art_x + (art_w > hw ? (art_w - hw) / 2 : 8), art_y + 44, art_x + art_w - 8, hero, HILITE);
+            const char *sub_hero = s_meta.is_bios ? "System BIOS & VMU" :
+                                   (s_meta.multidisc ? "Multi-Disc Set" : "Dreamcast Disc Image");
+            const u32 shw = text_width(sub_hero);
+            text_px(px, art_x + (art_w > shw ? (art_w - shw) / 2 : 8), art_y + 82, art_x + art_w - 8, sub_hero, DIM);
+
+            // Full wrapped title
+            u32 cy = art_y + art_h + 14;
+            cy += text_wrapped_box(px, rx + 16, cy, rw - 32, 3, sel_e->name, HILITE) * FONT_LINE + 10;
+
+            // Badges row
+            u32 bx = rx + 16;
+            bx += draw_badge(px, bx, cy, s_meta.ext.c_str(), BADGE_BG, HILITE) + 8;
+            if (s_meta.multidisc)
+                bx += draw_badge(px, bx, cy, "MULTI-DISC", BADGE_BG, ACCENT_BLUE) + 8;
+            if (s_meta.has_cfg && bx + 95 < rx + rw - 12)
+                draw_badge(px, bx, cy, "CUSTOM", OK_BG, OK_COL);
+            cy += FONT_LINE + 14;
+
+            // IP.BIN compatibility info (when available for GDI)
+            if (s_meta.has_ipbin)
+            {
+                if (s_meta.region[0])
+                {
+                    char reg_line[48];
+                    snprintf(reg_line, sizeof(reg_line), "Region: %s", s_meta.region);
+                    text_px(px, rx + 16, cy, rx + rw - 16, reg_line, DIM);
+                    cy += FONT_LINE + 2;
+                }
+                if (s_meta.wince)
+                {
+                    fill_rect(px, rx + 14, cy, rw - 28, FONT_LINE * 2 + 12, WARN_BG);
+                    draw_border(px, rx + 14, cy, rw - 28, FONT_LINE * 2 + 12, 1, WARN_COL);
+                    text_wrapped_box(px, rx + 22, cy + 6, rw - 44, 2, "Windows CE: Not supported yet", WARN_COL);
+                    cy += FONT_LINE * 2 + 20;
+                }
+                else
+                {
+                    const char *vga_txt = s_meta.vga_ok ? "Video: VGA Supported" : "Non-VGA: Use Composite";
+                    draw_badge(px, rx + 16, cy, vga_txt, s_meta.vga_ok ? OK_BG : WARN_BG,
+                               s_meta.vga_ok ? OK_COL : WARN_COL);
+                    cy += FONT_LINE + 14;
+                }
+            }
+
+            // Active quick profile summary pinned near bottom of right card
+            const u32 sum_y = ry + rh - 148;
+            fill_rect(px, rx + 14, sum_y, rw - 28, 1, CARD_BORDER);
+            char cfg1[64], cfg2[64];
+            snprintf(cfg1, sizeof(cfg1), "3D: %s  |  %s", picker_core_option_value(2),
+                     picker_core_option(12) == 0 ? "VGA" : (picker_core_option(12) == 1 ? "Comp" : "RGB"));
+            snprintf(cfg2, sizeof(cfg2), "Disc: %s  |  2P: %s",
+                     picker_core_option(10) == 2 ? "Instant" : (picker_core_option(10) == 1 ? "Real" : "4x"),
+                     picker_core_option(16) == 1 ? "On" : "Off");
+            text_px(px, rx + 16, sum_y + 10, rx + rw - 16, cfg1, DIM);
+            text_px(px, rx + 16, sum_y + 10 + FONT_LINE, rx + rw - 16, cfg2, DIM);
+
+            // BIOS status badge at bottom
+            const u32 bios_y = ry + rh - 48;
+            draw_badge(px, rx + 16, bios_y, s_bios_ok ? "BIOS: Ready" : "BIOS: Missing!",
+                       s_bios_ok ? OK_BG : WARN_BG, s_bios_ok ? OK_COL : WARN_COL);
+        }
+
         char count[24];
         snprintf(count, sizeof(count), "%d / %d", v.sel + 1, v.count);
-        text(px, MARGIN, 4 + v.visible + 1, count, DIM);
+        draw_footer(px, "A: Play   X: Options   Y: Help   L/R: Page   Hold +/-: Quit", count);
     }
     wiiu_gx2_show_ui(px, W, H);
 }
 
 void draw_loading_popup(u32 *px)
 {
-    const char *msg = "Loading...";
-    const u32 mid_row = (H / FONT_LINE) / 2;
-    const u32 bw = 320, bh = FONT_LINE + 36;
+    const char *msg = "Saving settings...";
+    const u32 bw = 360, bh = FONT_LINE + 40;
     const u32 bx = (W - bw) / 2;
-    const u32 by = mid_row * FONT_LINE - 14;
-    fill_rect(px, bx - 3, by - 3, bw + 6, bh + 6, HILITE);
-    fill_rect(px, bx, by, bw, bh, 0x0A152BFF);
+    const u32 by = (H - bh) / 2;
+    fill_rect(px, bx, by, bw, bh, BG_BAR);
+    draw_border(px, bx, by, bw, bh, 2, ACCENT_ORANGE);
     const u32 tx = (W - text_width(msg)) / 2;
-    text(px, tx, mid_row, msg, HILITE);
+    text_px(px, tx, by + 20, bx + bw - 12, msg, HILITE);
     wiiu_gx2_show_ui(px, W, H);
 }
 // Options page (picker_core); main_wiiu.cpp reads them with wiiu_picker_options, picker shown or not
@@ -350,15 +685,28 @@ const char *option_label(int i) { return options[i].label; }
 const char *option_help(int i) { return i >= 0 && i < options_count() ? options[i].help : nullptr; }
 } // namespace
 
-// the HOME menu (home_menu_wiiu.cpp), drawn over the paused game: the picture dimmed to half, a title, the rows with
-// the selected one highlighted, and a help line at the bottom
+// the HOME menu (home_menu_wiiu.cpp), drawn over the paused game as a modern floating modal card
 void wiiu_menu_draw(u32 *px, const char *title, const char *const *rows, int n, int sel, const char *help)
 {
     for (u32 i = 0; i < W * H; i++)
-        px[i] = 0x00000080;   // black at half alpha: the game shows through, dimmed
-    text(px, MARGIN, 2, title, HILITE);
-    const int help_row = (int)(H / FONT_LINE) - 4;
-    const int max_vis = help_row - 5;
+        px[i] = 0x050914B4;   // dark dimmed overlay over the paused game
+
+    const u32 mx = 96, my = 44, mw = W - 192, mh = H - 88;
+    fill_rect(px, mx, my, mw, mh, CARD_BG);
+    draw_border(px, mx, my, mw, mh, 2, CARD_BORDER);
+
+    // Modal header
+    fill_rect(px, mx + 2, my + 2, mw - 4, 52, BG_BAR);
+    fill_rect(px, mx + 2, my + 52, mw - 4, 2, ACCENT_BLUE);
+    fill_rect(px, mx + 16, my + 14, 5, 26, ACCENT_ORANGE);
+    text_px(px, mx + 30, my + 12, mx + mw - 20, title, HILITE);
+
+    // Rows area
+    const u32 list_y = my + 64;
+    const u32 help_h = 112;
+    const u32 list_h = mh - 64 - help_h - 12;
+    const u32 row_h = FONT_LINE + 6;
+    const int max_vis = (int)(list_h / row_h) > 1 ? (int)(list_h / row_h) : 1;
     int top = 0;
     if (n > max_vis)
     {
@@ -370,36 +718,49 @@ void wiiu_menu_draw(u32 *px, const char *title, const char *const *rows, int n, 
     for (int k = 0; k < vis; k++)
     {
         const int i = top + k;
-        char line[160];
-        snprintf(line, sizeof(line), "%s %s", i == sel ? ">" : " ", rows[i]);
-        text(px, MARGIN, 4 + k, line, i == sel ? HILITE : FG);
+        const u32 ry = list_y + (u32)k * row_h;
+        const bool is_sel = (i == sel);
+        if (is_sel)
+        {
+            fill_rect(px, mx + 14, ry, mw - 36, row_h - 2, ROW_SEL);
+            fill_rect(px, mx + 14, ry, 5, row_h - 2, ACCENT_ORANGE);
+        }
+        text_px(px, mx + 28, ry + 3, mx + mw - 28, rows[i], is_sel ? HILITE : FG);
     }
+    draw_scrollbar(px, mx + mw - 16, list_y, list_h, top, vis, n);
+
+    // Help card + button hint at bottom of modal
+    const u32 hy = my + mh - help_h - 2;
+    fill_rect(px, mx + 2, hy, mw - 4, help_h, BG_BAR);
+    fill_rect(px, mx + 2, hy, mw - 4, 1, CARD_BORDER);
     if (help)
-        text_wrapped(px, MARGIN, help_row, help, DIM);
+        text_wrapped_box(px, mx + 18, hy + 10, mw - 36, 2, help, FG);
+    text_px(px, mx + 18, hy + help_h - FONT_LINE - 4, mx + mw - 18, "A: Select   B / HOME: Back", DIM);
 }
+
 void wiiu_menu_size(u32 *w, u32 *h) { *w = W; *h = H; }
-// a small label in the top left over the running game (fast-forward, the start hint): transparent but for a dark
-// box behind the text
+
+// a small label in the top left over the running game (fast-forward): dark toast with orange accent
 void wiiu_label_draw(u32 *px, const char *s)
 {
     for (u32 i = 0; i < W * H; i++)
         px[i] = 0;
-    u32 width = 0;
-    for (const char *c = s; *c; c++)
-        if (*c >= 32 && *c < 127)
-            width += font_glyphs[*c - 32].advance;
-    const u32 x0 = MARGIN - 10, x1 = MARGIN + width + 10 < W ? MARGIN + width + 10 : W, y0 = FONT_LINE - 6,
-              y1 = 2 * FONT_LINE + 6;
-    for (u32 y = y0; y < y1 && y < H; y++)
-        for (u32 x = x0; x < x1; x++)
-            px[y * W + x] = 0x000000B0;
-    text(px, MARGIN, 1, s, FG);
+    const u32 width = text_width(s);
+    const u32 bx = MARGIN - 8, by = 18;
+    const u32 bw = (width + 28 < W - bx) ? (width + 28) : (W - bx);
+    const u32 bh = FONT_LINE + 10;
+    fill_rect(px, bx, by, bw, bh, 0x0B1324DC);
+    fill_rect(px, bx, by, 4, bh, ACCENT_ORANGE);
+    text_px(px, bx + 12, by + 5, bx + bw - 8, s, HILITE);
 }
 
 
 static void setup(const char *home)
 {
     static std::string data_dir;
+    settings_home = home;
+    if (!settings_home.empty() && settings_home.back() != '/')
+        settings_home.push_back('/');
     data_dir = home;
     while (data_dir.size() > 1 && data_dir.back() == '/')
         data_dir.pop_back();
@@ -421,11 +782,18 @@ static void setup(const char *home)
     bios_help = "Dreamcast BIOS: dc_boot.bin and dc_flash.bin in " + data_dir + "/data/. Memory cards A1-D2 are "
                 "vmu_save_*.bin there too; the Dreamcast menu's File screen copies and deletes saves.";
     cfg.help_extra = bios_help.c_str();
+    warning.clear();
     std::string boot = data_dir + "/data/dc_boot.bin";
     if (FILE *f = fopen(boot.c_str(), "rb"))
+    {
         fclose(f);
+        s_bios_ok = true;
+    }
     else
+    {
+        s_bios_ok = false;
         warning = "BIOS NOT FOUND: nothing will boot until dc_boot.bin and dc_flash.bin are in data/";
+    }
     cfg.warning = warning.empty() ? nullptr : warning.c_str();
     // the core's mapping (plugs/drkMapleDevices): by position, the bottom button is the Dreamcast's A
     static const char *const controls[] = {
@@ -460,7 +828,6 @@ static void setup(const char *home)
 // read after the game is chosen (the first WIIU_GAME_OPTIONS: fast memory, light gun, 3D resolution, sound when slow)
 // can be set per game: the speed options are read before the picker runs.
 extern char selectedFilePath[512];   // main_wiiu.cpp
-static std::string settings_home;
 std::string wiiu_game_name(const char *path)
 {
     std::string n = path;
@@ -630,7 +997,7 @@ void wiiu_picker_speed_options(const char *home, bool *gfx_core, bool *sound_cor
 // Windows CE games freeze the whole console (README), past anything the crash guard can catch, so the game list
 // warns before one starts. The disc's header (IP.BIN, at the start of the GDI's track at LBA 45000) says so: its
 // peripherals field (7 hex digits at 0x38) has bit 0 set. Only GDIs are checked; other images start as before.
-static bool disc_uses_wince(const char *gdi_path)
+static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_vga, char *out_region, size_t rsz)
 {
     const size_t len = strlen(gdi_path);
     if (len < 4 || strcasecmp(gdi_path + len - 4, ".gdi"))
@@ -677,10 +1044,33 @@ static bool disc_uses_wince(const char *gdi_path)
     fclose(t);
     if (!got || memcmp(hdr, "SEGA SEGAKATANA", 15))
         return false;
+
     char periph[8];
     memcpy(periph, hdr + 0x38, 7);
     periph[7] = 0;
-    return (strtoul(periph, nullptr, 16) & 1) != 0;
+    const unsigned long pval = strtoul(periph, nullptr, 16);
+    if (out_wince) *out_wince = (pval & 1) != 0;
+    if (out_vga)   *out_vga   = (pval & 0x10) != 0;
+
+    if (out_region && rsz > 0)
+    {
+        std::string reg;
+        for (int i = 0; i < 8; i++)
+        {
+            const char c = hdr[0x30 + i];
+            if (c == 'U') reg += (reg.empty() ? "USA" : "/USA");
+            else if (c == 'J') reg += (reg.empty() ? "JPN" : "/JPN");
+            else if (c == 'E') reg += (reg.empty() ? "EUR" : "/EUR");
+        }
+        snprintf(out_region, rsz, "%s", reg.empty() ? "Unknown" : reg.c_str());
+    }
+    return true;
+}
+
+static bool disc_uses_wince(const char *gdi_path)
+{
+    bool wince = false;
+    return inspect_gdi_header(gdi_path, &wince, nullptr, nullptr, 0) && wince;
 }
 
 // the warning: true when the player chose Start anyway (Back to the game list is selected first; B is the same)
@@ -730,13 +1120,17 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
     }
 
     picker_core_scan();
-    picker_core_set_visible((int)(H / FONT_LINE) - 7);   // under the header, leaving a margin at the bottom
+    picker_core_set_visible(picker_list_rows());
+    s_meta.sel = -1;
+    if (const char *last = picker_core_config("last_game"))
+        picker_core_select_name(last);
     printf("[picker] %d choices under %s\n", picker_core_view()->count, picker_core_content_dir());
 
     std::vector<u32> px(W * H);
     bool chosen = false;
     picker_view shown = {};
     u32 prev_btns = ~0u;
+    int last_min = -1;
     bool first = true;
     while (wiiu_app_running())
     {
@@ -769,11 +1163,14 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             chosen = true;
             break;
         }
+        OSCalendarTime ct;
+        OSTicksToCalendarTime(OSGetTime(), &ct);
         const picker_view &v = *picker_core_view();
-        if (first || memcmp(&v, &shown, sizeof(v)))
+        if (first || ct.tm_min != last_min || memcmp(&v, &shown, sizeof(v)))
         {
             draw(px.data());
             shown = v;
+            last_min = ct.tm_min;
             first = false;
         }
         wiiu_gx2_frame();   // shows the image and waits for VSync
@@ -782,6 +1179,7 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
     {
         const picker_entry *e = picker_core_selected();
         snprintf(path, size, "%s", e->path);
+        wiiu_settings_set(wiiu_config_path(), "last_game", e->name);
         printf("[picker] chose '%s'\n", e->name);
     }
     wiiu_gx2_hide_ui();   // the framebuffer path, black until the game's first frame

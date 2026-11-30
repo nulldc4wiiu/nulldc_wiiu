@@ -65,6 +65,8 @@ enum {
     PICKER_BTN_QUIT_COMBO = 16,   /* the UI's "leave" combination is held (nullDC: + and -) */
     PICKER_BTN_OPTIONS = 32,      /* opens and closes the options page */
     PICKER_BTN_BACK = 64,         /* leaves the options page */
+    PICKER_BTN_PAGE_UP = 128,     /* L / ZL: jump up one page */
+    PICKER_BTN_PAGE_DOWN = 256,   /* R / ZR: jump down one page */
 };
 
 /* What picker_core_input reports. */
@@ -93,6 +95,8 @@ const picker_entry *picker_core_entry(int i);   /* 0..count-1 */
 
 /* Rows of the list on screen at once (the host's layout); 15 by default. */
 void picker_core_set_visible(int rows);
+/* Moves selection to the entry whose name matches `name` (if found). */
+void picker_core_select_name(const char *name);
 
 /* Feed the buttons held now and a millisecond clock; call every frame. Buttons held when the picker starts
  * only count once released (a press left over from the Wii U Menu). */
