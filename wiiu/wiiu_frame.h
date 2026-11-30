@@ -68,6 +68,10 @@ struct WiiuFrame
     u32 rtt, rtt_addr, rtt_ctrl, rtt_stride, rtt_w, rtt_h;
     // the screen-space canvas the geometry was submitted in: 640x480, or as the video mode and scalers make it
     float canvas_w, canvas_h;
+    // split_screen multipass: this render covers only clip (x0, y0, x1, y1, inclusive framebuffer pixels) of the
+    // canvas; the GX2 side draws it into its band of the picture and keeps the rest (the other players' passes)
+    bool split_pass;
+    u16 clip[4];
     // fog state at StartRender
     u16 fog_table[128];
     u32 fog_col_ram, fog_col_vert, fog_clamp_min, fog_clamp_max;

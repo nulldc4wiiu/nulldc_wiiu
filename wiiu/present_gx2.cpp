@@ -400,6 +400,8 @@ static u32 trans_order[WIIU_MAX_STRIPS], trans_count;
 static float trans_key[WIIU_MAX_STRIPS];
 static bool have_3d;
 static float canvas_w = 640.0f, canvas_h = 480.0f;   // of the screen frame being drawn
+static bool draw_split;   // the committed scene is a split-screen pass (Scene::split_pass)
+static u16 draw_clip[4];
 // a new screen frame was converted and isn't in the render target yet; without one the target keeps the last
 // picture and only the blits run
 static bool scene_dirty;
@@ -422,6 +424,8 @@ static float fog_density;
 // screen frame's.
 struct Scene
 {
+    bool split_pass;                 // split_screen multipass: draw into the band only, keep the rest of the picture
+    u16 clip[4];                     // x0, y0, x1, y1 inclusive, framebuffer pixels
     WiiuStrip strips[WIIU_MAX_STRIPS];
     u32 strip_idx[WIIU_MAX_STRIPS], strip_count, idx_owner, idx_count;
     WiiuModVol modvols[WIIU_MAX_MV_PARAMS];
@@ -857,6 +861,8 @@ static void build_scene(const WiiuFrame *f, GpuVertex *out, u32 *idx, float w, f
     intake_frames++;
     sc->canvas_w = f->canvas_w;
     sc->canvas_h = f->canvas_h;
+    sc->split_pass = f->split_pass;
+    memcpy(sc->clip, f->clip, sizeof(sc->clip));
 }
 
 static int intake_main(int, const char **)
@@ -1007,6 +1013,8 @@ static void adopt_scene()
     scene_dirty = true;
     canvas_w = sc.canvas_w;
     canvas_h = sc.canvas_h;
+    draw_split = sc.split_pass;
+    memcpy(draw_clip, sc.clip, sizeof(draw_clip));
     drawn_frame_seq = sc.frame_seq;
     have_3d = true;
     last_3d_vblank = wiiu_vblanks;
@@ -1351,13 +1359,9 @@ static void stencil_pass(GX2CompareFunction func, GX2StencilFunction op, u8 test
 // are in front of the scene, so it ends up set where an odd number of surfaces is in front: inside a closed
 // volume. A header with mode 1 (inside) or 2 (outside) closes the volume: bit 0x02 collects the pixels it
 // covers and 0x01 is cleared. Pixels with 0x02 whose polygon takes shadows (0x80) are then darkened.
-#ifdef WIIU_INSTRUMENT
 static inline void scene_scissor(u32 x, u32 y, u32 w, u32 h);
-// the volumes' boxes go through the bottleneck knob's scissor too (knob=1: 1x1)
+// the volumes' boxes go through the same scissor (kept inside a split-screen band)
 static inline void box_scissor(u32 x, u32 y, u32 w, u32 h) { scene_scissor(x, y, w, h); }
-#else
-static inline void box_scissor(u32 x, u32 y, u32 w, u32 h) { GX2SetScissor(x, y, w, h); }
-#endif
 static void draw_modvols(u32 width, u32 height, float tile_x, float tile_y)
 {
     if (!modvol_count || !(shad_scale & 0x100))
@@ -1439,20 +1443,52 @@ static void draw_modvols(u32 width, u32 height, float tile_x, float tile_y)
 }
 
 // target and clears
+// split_screen multipass: while a pass is drawn, every scissor stays inside its band (render-target pixels)
+static bool band_on;
+static u32 band_x0, band_y0, band_x1, band_y1;   // [x0, x1) x [y0, y1)
+static inline void scene_scissor(u32 x, u32 y, u32 w, u32 h)
+{
+    if (band_on)
+    {
+        u32 x1 = x + w, y1 = y + h;
+        x = x < band_x0 ? band_x0 : x;
+        y = y < band_y0 ? band_y0 : y;
+        x1 = x1 > band_x1 ? band_x1 : x1;
+        y1 = y1 > band_y1 ? band_y1 : y1;
+        w = x1 > x ? x1 - x : 0;
+        h = y1 > y ? y1 - y : 0;
+    }
+    GX2SetScissor(x, y, w, h);
+}
+
+// a split-screen pass's band in render-target pixels, from its clip (x0, y0, x1, y1, inclusive canvas pixels)
+static void band_begin(const u16 clip[4], u32 rt_w, u32 rt_h, float cw, float ch)
+{
+    const float sx = rt_w / cw, sy = rt_h / ch;
+    band_x0 = (u32)(clip[0] * sx);
+    band_y0 = (u32)(clip[1] * sy);
+    band_x1 = (u32)((clip[2] + 1) * sx);
+    band_y1 = (u32)((clip[3] + 1) * sy);
+    band_x1 = band_x1 > rt_w ? rt_w : band_x1;
+    band_y1 = band_y1 > rt_h ? rt_h : band_y1;
+    band_on = true;
+}
+
 static void scene_setup(GX2ColorBuffer *color, GX2DepthBuffer *depth, u32 width, u32 height)
 {
     GX2SetContextState(rt_ctx);
     GX2SetColorBuffer(color, GX2_RENDER_TARGET_0);
     GX2SetDepthBuffer(depth);
     GX2SetViewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
-    GX2SetScissor(0, 0, width, height);
-    GX2ClearColor(color, 0.0f, 0.0f, 0.0f, 1.0f);
+    scene_scissor(0, 0, width, height);
+    if (!band_on)
+        GX2ClearColor(color, 0.0f, 0.0f, 0.0f, 1.0f);   // a split-screen pass keeps the other players' bands
     GX2ClearDepthStencilEx(depth, 0.0f, 0, GX2_CLEAR_FLAGS_BOTH);
     GX2SetContextState(rt_ctx);   // the clears change state
     GX2SetColorBuffer(color, GX2_RENDER_TARGET_0);
     GX2SetDepthBuffer(depth);
     GX2SetViewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
-    GX2SetScissor(0, 0, width, height);
+    scene_scissor(0, 0, width, height);
 }
 
 // all of a scene's state and draws
@@ -1500,7 +1536,7 @@ static void scene_body(u32 width, u32 height, GX2RBuffer *vbuf, GX2RBuffer *ibuf
     {
         if (pass == 2)
         {
-            GX2SetScissor(0, 0, width, height);   // the volume passes cover the whole target
+            scene_scissor(0, 0, width, height);   // the volume passes cover the whole target
             last_clip = 0;
             draw_modvols(width, height, tile_x, tile_y);
         }
@@ -1570,9 +1606,9 @@ static void scene_body(u32 width, u32 height, GX2RBuffer *vbuf, GX2RBuffer *ibuf
             {
                 flush(BRK_CLIP);
                 if (clip)
-                    GX2SetScissor(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+                    scene_scissor(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
                 else
-                    GX2SetScissor(0, 0, width, height);
+                    scene_scissor(0, 0, width, height);
                 last_clip = clip;
             }
             ISP_TSP isp; isp.full = st.isp;
@@ -1690,7 +1726,7 @@ static void scene_body(u32 width, u32 height, GX2RBuffer *vbuf, GX2RBuffer *ibuf
                 for (const auto &b : bands)
                     if (b[2] > b[0] && b[3] > b[1])
                     {
-                        GX2SetScissor(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+                        scene_scissor(b[0], b[1], b[2] - b[0], b[3] - b[1]);
                         run_first = first;
                         run_count = n_idx;
                         run_strips = 1;
@@ -2225,9 +2261,13 @@ void wiiu_gx2_frame()
         wiiu_gx2_stage = "draw 3D scene";
         {
             commit(&scenes[geo_cur]);
+            // split_screen multipass: the pass draws into its band of the picture, which keeps the other bands
+            if (draw_split)
+                band_begin(draw_clip, RT_W, RT_H, canvas_w, canvas_h);
             draw_scene(&rt_color, &rt_depth, RT_W, RT_H, &geo_buf[geo_cur], &idx_buf[geo_cur], 32.0f * RT_W / canvas_w,
                        32.0f * RT_H / canvas_h);
             mv_bbox_check();
+            band_on = false;
         }
         scene_dirty = false;
     }

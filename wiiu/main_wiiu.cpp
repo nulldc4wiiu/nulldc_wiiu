@@ -237,6 +237,8 @@ char selectedFilePath[512] = "";
 static FILE *log_file;
 static int fastmem = -1;   // wiiu.cfg fastmem=: 0 off, 1 on; -1: the picker's option decides
 static bool controller_type_set;   // wiiu.cfg set g_controller_type: it wins over the picker's light gun option
+static bool split_set;             // wiiu.cfg set g_split_screen_preset: it wins over the per-game list
+extern "C" int g_split_screen_preset;   // presets_generated.cpp: 2 = multipass (render_gx2.cpp)
 extern int wiiu_rt_width;   // present_gx2.cpp
 void wiiu_disc_stats();     // disc_cache_wiiu.cpp
 // exp_gx2_core: the emulator parks here, between frames, before the foreground is released, so GX2 can shut down
@@ -695,6 +697,7 @@ static void load_wiiu_cfg()
                     found = true;
                 }
             controller_type_set |= !strcmp(key, "g_controller_type");
+            split_set |= !strcmp(key, "g_split_screen_preset");
             printf("[wiiu] cfg %s=%s%s\n", key, value, found ? "" : " (unknown key, ignored)");
         }
     }
@@ -1056,6 +1059,21 @@ static int app_main()
                     {
                         g_controller_type = 1;
                         printf("[wiiu] %s: light gun on (a gun game)\n", g);
+                    }
+        }
+        {
+            // split-screen games that render one pass per player view into the same framebuffer: each pass goes into
+            // its band of the picture instead of being shown on its own (issue #4: MagForce Racing 2P-4P flickered
+            // between the players' views). The name is the disc file's
+            // Killer Loop: MagForce Racing's PAL name
+            static const char *const multipass_games[] = { "MagForce Racing", "Killer Loop" };
+            if (!split_set)
+                for (const char *g : multipass_games)
+                    if (strcasestr(selectedFilePath, g))
+                    {
+                        g_split_screen_preset = 2;
+                        printf("[wiiu] %s: split screen multipass\n", g);
+                        break;
                     }
         }
         if (!rt_width_set)
