@@ -240,6 +240,7 @@ static bool controller_type_set;   // wiiu.cfg set g_controller_type: it wins ov
 static bool idle_x3_set;           // wiiu.cfg set g_idle_x3_preset: it wins over the per-game list
 extern "C" int g_idle_x3_preset;   // presets_generated.cpp: the JIT's idle-loop rule, x3 instead of x30
 extern int wiiu_rt_width;   // present_gx2.cpp
+extern int wiiu_gpu_convert;   // present_gx2.cpp
 void wiiu_disc_stats();     // disc_cache_wiiu.cpp
 // exp_gx2_core: the emulator parks here, between frames, before the foreground is released, so GX2 can shut down
 // cleanly (with the emulator running flat out, HOME could hang otherwise)
@@ -671,6 +672,8 @@ static void load_wiiu_cfg()
             g_exp_fm_x = atoi(value);
         else if (!strcmp(key, "exp_ps_ftrv"))
             g_exp_ps_ftrv = atoi(value);
+        else if (!strcmp(key, "gpu_convert"))
+            wiiu_gpu_convert = atoi(value);
         else if (!strcmp(key, "sdlog") && atoi(value))
         {
             if (!log_lock_ready)
