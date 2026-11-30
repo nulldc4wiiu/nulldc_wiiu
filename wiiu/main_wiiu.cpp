@@ -17,6 +17,7 @@
 #include <coreinit/codegen.h>
 #include <coreinit/core.h>
 #include <coreinit/debug.h>
+#include <coreinit/event.h>
 #include <coreinit/exception.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
@@ -141,6 +142,44 @@ static void print_crash()
 // a second-by-second report from a thread on another core that waits on nothing the emulator or the GX2 thread
 // use, so it still speaks when either of them hangs: what the GX2 thread is doing and since when, and whether the
 // emulator moves (vblanks, renders, PC)
+// ---- closing: every nullDC thread ends before main() returns ----
+// A thread still alive (or finished but not joined) when main() returns hangs the console on the way to the Wii U
+// Menu (seen on every exit path: the log reaches "returning from main", then the console freezes).
+volatile bool wiiu_threads_quit;
+// wakes t (through wake, if it waits on an event) until it ends, up to 1 s, then joins it; false: still running
+bool wiiu_join_thread(OSThread *t, OSEvent *wake, const char *what)
+{
+    if (!t || t->tag != OS_THREAD_TAG)
+        return true;   // never started
+    wiiu_threads_quit = true;
+    for (int i = 0; i < 1000 && !OSIsThreadTerminated(t); i++)
+    {
+        if (wake)
+            OSSignalEvent(wake);
+        OSSleepTicks(OSMillisecondsToTicks(1));
+    }
+    if (!OSIsThreadTerminated(t))
+    {
+        printf("[wiiu] exit: the %s thread didn't stop\n", what);
+        return false;
+    }
+    OSJoinThread(t, nullptr);
+    return true;
+}
+static OSThread watch_thread;
+void wiiu_gx2_threads_stop();   // present_gx2.cpp
+void wiiu_disc_reader_stop();   // disc_cache_wiiu.cpp
+void aica_thread_stop();        // plugs/nullAICA/aica.cpp
+static void stop_threads()
+{
+    wiiu_threads_quit = true;
+    wiiu_gx2_threads_stop();
+    wiiu_disc_reader_stop();
+    aica_thread_stop();
+    wiiu_join_thread(&watch_thread, nullptr, "watchdog");
+    printf("[wiiu] exit: helper threads stopped\n");
+}
+
 static int watchdog(int, const char **)
 {
     const char *last_stage = nullptr;
@@ -148,7 +187,10 @@ static int watchdog(int, const char **)
     bool crash_printed = false;
     for (int t = 0; ; t++)
     {
-        OSSleepTicks(OSSecondsToTicks(1));
+        for (int i = 0; i < 10 && !wiiu_threads_quit; i++)
+            OSSleepTicks(OSMillisecondsToTicks(100));
+        if (wiiu_threads_quit)
+            break;
         if (crash.type && !crash_printed)
         {
             print_crash();
@@ -308,6 +350,8 @@ static void stop_emulator(OSThread *thread)
     else
     {
         OSJoinThread(thread, nullptr);
+        void wiiu_disc_close_files();   // plugs/ImgReader/iso9660.cpp
+        wiiu_disc_close_files();        // first: the saves below need files of their own
         // keep BIOS settings (date, language, sound) and game flash data for the next run
         dc_flash_save_at_exit();
     }
@@ -696,7 +740,10 @@ int main(int argc, char **argv)
         for (int i = 0; i < 3000 && !app_done; i++)
             OSSleepTicks(OSMillisecondsToTicks(1));
         printf("[wiiu] exit: GX2 thread %s\n", app_done ? "finished" : "NOT FINISHED, leaving anyway");
+        if (app_done)
+            wiiu_join_thread(&app, nullptr, "GX2");   // a finished thread nobody joined stays in the process too
         WHBProcShutdown();
+        printf("[wiiu] exit: back to the system (%d threads left, the system's own)\n", OSCheckActiveThreads());
         return 0;
     }
     return app_main();
@@ -807,7 +854,7 @@ static int app_main()
     OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM, on_program);
     // the watchdog runs on a core neither the emulator nor (normally) the GX2 thread uses
     {
-        static OSThread watch;
+        OSThread &watch = watch_thread;
         const u32 wsize = 64 * 1024;
         u8 *wstack = (u8 *)memalign(16, wsize);
         const u32 other = OSGetCodegenCore() == 2 ? 0 : 2;
@@ -895,6 +942,7 @@ static int app_main()
     wiiu_audio_shutdown();
     printf("[wiiu] exit: audio down\n");
     wiiu_gx2_shutdown();
+    stop_threads();
     printf("[wiiu] exit: graphics down\n");
     if (log_file)
         fclose(log_file);

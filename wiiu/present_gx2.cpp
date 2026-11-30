@@ -706,6 +706,8 @@ static void log_frame(const WiiuFrame *f, u32 frames_taken);
 // ---- worker core ---------------------------------------------------------------------------------------
 // The worker (core 2) runs jobs the GX2 thread waits for; the 2D path's framebuffer conversion has its own thread
 // on core 0 (fb_thread, below), which the GX2 thread doesn't wait for.
+extern volatile bool wiiu_threads_quit;                                     // main_wiiu.cpp: the app is closing
+bool wiiu_join_thread(OSThread *t, OSEvent *wake, const char *what);   // main_wiiu.cpp
 static OSThread worker;
 static OSEvent worker_go, worker_done;
 static void (*worker_job)(void *);
@@ -716,6 +718,8 @@ static int worker_main(int, const char **)
     for (;;)
     {
         OSWaitEvent(&worker_go);
+        if (wiiu_threads_quit)
+            break;
         worker_job(worker_arg);
         OSSignalEvent(&worker_done);
     }
@@ -732,6 +736,8 @@ static int fb_main(int, const char **)
     for (;;)
     {
         OSWaitEvent(&fb_go);
+        if (wiiu_threads_quit)
+            break;
         convert_fb(nullptr);
         fb_busy = false;
     }
@@ -858,6 +864,8 @@ static int intake_main(int, const char **)
     for (;;)
     {
         OSWaitEvent(&intake_go);
+        if (wiiu_threads_quit)
+            break;
         for (;;)
         {
             OSFastMutex_Lock(&frame_lock);
@@ -1075,6 +1083,8 @@ static int conv_main(int, const char **)
     for (;;)
     {
         OSWaitEvent(&conv_go);
+        if (wiiu_threads_quit)
+            break;
         convert_vertices(conv_job.f, conv_job.out, conv_job.from, conv_job.to, conv_job.hw, conv_job.hh, conv_job.scale);
         if (conv_job.mv_n)
         {
@@ -2364,4 +2374,14 @@ void wiiu_textures_after_load()
     OSFastMutex_Lock(&decode_lock);
     wiiu_textures_all_fresh();
     OSFastMutex_Unlock(&decode_lock);
+}
+
+// at exit, after wiiu_gx2_shutdown: wake the helper threads so they see wiiu_threads_quit, and join them. A thread
+// still alive when main() returns hangs the console on the way to the Wii U Menu.
+void wiiu_gx2_threads_stop()
+{
+    wiiu_join_thread(&worker, &worker_go, "GX2 worker");
+    wiiu_join_thread(&fb_thread, &fb_go, "framebuffer");
+    wiiu_join_thread(&intake, &intake_go, "intake");
+    wiiu_join_thread(&conv_thread, &conv_go, "convert");
 }

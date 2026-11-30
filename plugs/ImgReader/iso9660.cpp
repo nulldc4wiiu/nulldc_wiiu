@@ -139,6 +139,23 @@ static void iso_close_all()
 	iso_open_count=0;
 }
 
+#ifdef __WIIU__
+// at exit, once the emulator thread has stopped: every track file is closed before the exit's saves (with dozens
+// of tracks open there was no file left for them) and before the app relaunches for the game list
+void wiiu_disc_close_files()
+{
+	u32 n=0;
+	for (u32 i=0;i<iso_tc && i<101;i++)
+		if (iso_tracks[i].f)
+		{
+			fclose(iso_tracks[i].f);
+			iso_tracks[i].f=0;
+			n++;
+		}
+	printf("[disc] exit: %u track files closed\n",n);
+}
+#endif
+
 void iso_ReadSSect(u8* p_out,u32 sector,u32 secsz)
 {
 	for (s32 i=(s32)iso_tc-1;i>=0;i--)

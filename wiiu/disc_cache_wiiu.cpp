@@ -18,6 +18,8 @@ FILE *iso_track_file(int track);      // plugs/ImgReader/iso9660.cpp: the emulat
 volatile int wiiu_disc_reader_state;   // exit-hang diagnosis: 0 waiting for work, 1 opening a track, 2 reading
 int wiiu_disc_ctx;   // who is reading (dc/gdrom/gdromv3.cpp sets it): 0 DMA, 1 PIO, 2 CD audio; for the miss counts
 
+extern volatile bool wiiu_threads_quit;                                     // main_wiiu.cpp: the app is closing
+bool wiiu_join_thread(OSThread *t, OSEvent *wake, const char *what);   // main_wiiu.cpp
 namespace
 {
 const u32 CHUNK = 64, SLOTS = 32, MAX_SS = 2352, MAX_TRACKS = 101, QUEUE = 16;
@@ -152,6 +154,8 @@ int reader_main(int, const char **)
     for (;;)
     {
         OSWaitEvent(&wake);
+        if (wiiu_threads_quit)
+            break;
         for (;;)
         {
             OSFastMutex_Lock(&lock);
@@ -343,6 +347,18 @@ bool wiiu_disc_ready(int track, u32 index, u32 count)
         return true;
     }
     return false;
+}
+
+// at exit, after wiiu_disc_quiesce
+void wiiu_disc_reader_stop()
+{
+    if (ready && wiiu_join_thread(&reader, &wake, "disc reader"))
+        for (u32 i = 0; i < MAX_TRACKS; i++)
+            if (tracks[i].own)
+            {
+                fclose(tracks[i].own);   // the reader's own handles, now that it has stopped
+                tracks[i].own = nullptr;
+            }
 }
 
 OSThread *wiiu_disc_reader_thread() { return ready ? &reader : nullptr; }
