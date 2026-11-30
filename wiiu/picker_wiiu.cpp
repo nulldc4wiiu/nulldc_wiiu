@@ -18,7 +18,7 @@
 #include "font_roboto.h"
 #include "picker/picker_core.h"
 
-#define NULLDC_WIIU_VERSION "v0.800-U2.3"   // this Wii U release (upstream alpha 0.800); README-WiiU.md
+#define NULLDC_WIIU_VERSION "v0.800-U2.3.1"   // this Wii U release (upstream alpha 0.800); README-WiiU.md
 
 void wiiu_gx2_show_ui(const u32 *px, u32 w, u32 h);
 void wiiu_gx2_hide_ui();
@@ -336,31 +336,48 @@ struct GameMeta
     bool has_ipbin;
     bool wince;
     bool vga_ok;
+    bool detailed_loaded;
     char region[24];
     char prod_id[16];
 };
-GameMeta s_meta = { -1, "", "", false, false, false, false, false, false, true, "", "" };
+GameMeta s_meta = { -1, "", "", false, false, false, false, false, false, true, true, "", "" };
+std::vector<GameMeta> s_meta_cache;
+unsigned s_meta_due_ms = 0;
 
+// Fast, zero-SD-I/O metadata update while scrolling the game list
 void refresh_meta(int sel, const picker_entry *e)
 {
     if (!e)
         return;
     if (s_meta.sel == sel && s_meta.path == e->path)
         return;
+
+    for (const auto &cached : s_meta_cache)
+    {
+        if (cached.path == e->path)
+        {
+            s_meta = cached;
+            s_meta.sel = sel;
+            return;
+        }
+    }
+
     s_meta.sel = sel;
     s_meta.path = e->path;
     s_meta.is_bios = (e->path[0] == 0);
     s_meta.multidisc = (!s_meta.is_bios && strstr(e->path, " (Disc ") != nullptr);
     s_meta.has_cfg = false;
+    s_meta.has_autofix = false;
     s_meta.has_ipbin = false;
     s_meta.wince = false;
     s_meta.vga_ok = true;
     s_meta.region[0] = 0;
-    s_meta.has_autofix = false; s_meta.prod_id[0] = 0;
+    s_meta.prod_id[0] = 0;
 
     if (s_meta.is_bios)
     {
         s_meta.ext = "BIOS";
+        s_meta.detailed_loaded = true;
         return;
     }
     const char *dot = strrchr(e->path, '.');
@@ -373,16 +390,29 @@ void refresh_meta(int sel, const picker_entry *e)
     else
         s_meta.ext = "DISC";
 
-    if (FILE *cf = fopen(wiiu_game_settings_path(e->path).c_str(), "rb"))
+    // Defer SD reads until the cursor rests on this game for 280 ms
+    s_meta.detailed_loaded = false;
+    s_meta_due_ms = (unsigned)OSTicksToMilliseconds(OSGetSystemTime()) + 280;
+}
+
+// Deferred SD read (runs once per unique game after the user pauses on it)
+void load_meta_details()
+{
+    if (s_meta.detailed_loaded || s_meta.is_bios || s_meta.path.empty())
+        return;
+    if (FILE *cf = fopen(wiiu_game_settings_path(s_meta.path.c_str()).c_str(), "rb"))
     {
         fclose(cf);
         s_meta.has_cfg = true;
     }
     if (s_meta.ext == "GDI")
-        s_meta.has_ipbin = inspect_gdi_header(e->path, &s_meta.wince, &s_meta.vga_ok,
+        s_meta.has_ipbin = inspect_gdi_header(s_meta.path.c_str(), &s_meta.wince, &s_meta.vga_ok,
                                               s_meta.region, sizeof(s_meta.region),
                                               s_meta.prod_id, sizeof(s_meta.prod_id));
-    s_meta.has_autofix = (auto_compat_option(e->path, 12) >= 0 || auto_compat_option(e->path, 14) >= 0);
+    s_meta.has_autofix = (auto_compat_option(s_meta.path.c_str(), 12) >= 0 ||
+                          auto_compat_option(s_meta.path.c_str(), 14) >= 0);
+    s_meta.detailed_loaded = true;
+    s_meta_cache.push_back(s_meta);
 }
 
 int picker_list_rows()
@@ -1155,7 +1185,7 @@ std::string wiiu_config_path() { return settings_home + "config.txt"; }
 
 static int auto_compat_option(const char *path, int opt_id, const char **out_reason)
 {
-    if (!path || !*path)
+    if (!path || !*path || (opt_id != 12 && opt_id != 14))
         return -1;
     bool wince = false, vga_ok = true;
     char prod[16] = "";
@@ -1196,12 +1226,19 @@ static void apply_game_overrides(bool log)
     if (!selectedFilePath[0])
         return;
     const std::string gpath = wiiu_game_settings_path(selectedFilePath);
+    safefile_recover(gpath.c_str(), ".new");
+    bool has_file = false;
+    if (FILE *f = fopen(gpath.c_str(), "r"))
+    {
+        fclose(f);
+        has_file = true;
+    }
     for (int i = 0; i < options_count(); i++)
     {
         if (!wiiu_option_per_game(i) || options[i].transient)
             continue;
         // 1) Automatic compatibility rule (only when user hasn't set a manual override)
-        const std::string v = wiiu_settings_get(gpath, options[i].key);
+        const std::string v = has_file ? wiiu_settings_get(gpath, options[i].key) : "";
         if (v.empty())
         {
             const char *why = nullptr;
@@ -1277,15 +1314,46 @@ void wiiu_picker_speed_options(const char *home, bool *gfx_core, bool *sound_cor
 // Windows CE games freeze the whole console (README), past anything the crash guard can catch, so the game list
 // warns before one starts. The disc's header (IP.BIN, at the start of the GDI's track at LBA 45000) says so: its
 // peripherals field (7 hex digits at 0x38) has bit 0 set. Only GDIs are checked; other images start as before.
+struct GdiCacheEntry
+{
+    std::string path;
+    bool ok;
+    bool wince;
+    bool vga_ok;
+    char region[24];
+    char prod[16];
+};
+static std::vector<GdiCacheEntry> s_gdi_cache;
+
 static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_vga,
                                char *out_region, size_t rsz, char *out_prod, size_t psz)
 {
     const size_t len = strlen(gdi_path);
     if (len < 4 || strcasecmp(gdi_path + len - 4, ".gdi"))
         return false;
+
+    for (const auto &c : s_gdi_cache)
+    {
+        if (c.path == gdi_path)
+        {
+            if (c.ok)
+            {
+                if (out_wince) *out_wince = c.wince;
+                if (out_vga)   *out_vga   = c.vga_ok;
+                if (out_region && rsz > 0) snprintf(out_region, rsz, "%s", c.region);
+                if (out_prod && psz > 0)   snprintf(out_prod, psz, "%s", c.prod);
+            }
+            return c.ok;
+        }
+    }
+
+    GdiCacheEntry entry = { gdi_path, false, false, true, "", "" };
     FILE *g = fopen(gdi_path, "r");
     if (!g)
+    {
+        s_gdi_cache.push_back(entry);
         return false;
+    }
     std::string dir(gdi_path);
     dir = dir.substr(0, dir.find_last_of('/') + 1);
     char line[600], file[512] = "";
@@ -1316,45 +1384,56 @@ static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_
     }
     fclose(g);
     if (!file[0])
+    {
+        s_gdi_cache.push_back(entry);
         return false;
+    }
     FILE *t = fopen((dir + file).c_str(), "rb");
     if (!t)
+    {
+        s_gdi_cache.push_back(entry);
         return false;
+    }
     char hdr[0x50];
     const bool got = !fseek(t, offset + (sector_size == 2352 ? 16 : 0), SEEK_SET) && fread(hdr, 1, sizeof(hdr), t) == sizeof(hdr);
     fclose(t);
     if (!got || memcmp(hdr, "SEGA SEGAKATANA", 15))
+    {
+        s_gdi_cache.push_back(entry);
         return false;
+    }
 
     char periph[8];
     memcpy(periph, hdr + 0x38, 7);
     periph[7] = 0;
     const unsigned long pval = strtoul(periph, nullptr, 16);
-    if (out_wince) *out_wince = (pval & 1) != 0;
-    if (out_vga)   *out_vga   = (pval & 0x10) != 0;
+    entry.ok = true;
+    entry.wince = (pval & 1) != 0;
+    entry.vga_ok = (pval & 0x10) != 0;
 
-    if (out_region && rsz > 0)
+    std::string reg;
+    for (int i = 0; i < 8; i++)
     {
-        std::string reg;
-        for (int i = 0; i < 8; i++)
-        {
-            const char c = hdr[0x30 + i];
-            if (c == 'U') reg += (reg.empty() ? "USA" : "/USA");
-            else if (c == 'J') reg += (reg.empty() ? "JPN" : "/JPN");
-            else if (c == 'E') reg += (reg.empty() ? "EUR" : "/EUR");
-        }
-        snprintf(out_region, rsz, "%s", reg.empty() ? "Unknown" : reg.c_str());
+        const char c = hdr[0x30 + i];
+        if (c == 'U') reg += (reg.empty() ? "USA" : "/USA");
+        else if (c == 'J') reg += (reg.empty() ? "JPN" : "/JPN");
+        else if (c == 'E') reg += (reg.empty() ? "EUR" : "/EUR");
     }
-    if (out_prod && psz > 0)
-    {
-        char pid[11];
-        memcpy(pid, hdr + 0x40, 10);
-        pid[10] = 0;
-        int end = 9;
-        while (end >= 0 && pid[end] == ' ')
-            pid[end--] = 0;
-        snprintf(out_prod, psz, "%s", pid);
-    }
+    snprintf(entry.region, sizeof(entry.region), "%s", reg.empty() ? "Unknown" : reg.c_str());
+
+    char pid[11];
+    memcpy(pid, hdr + 0x40, 10);
+    pid[10] = 0;
+    int end = 9;
+    while (end >= 0 && pid[end] == ' ')
+        pid[end--] = 0;
+    snprintf(entry.prod, sizeof(entry.prod), "%s", pid);
+
+    s_gdi_cache.push_back(entry);
+    if (out_wince) *out_wince = entry.wince;
+    if (out_vga)   *out_vga   = entry.vga_ok;
+    if (out_region && rsz > 0) snprintf(out_region, rsz, "%s", entry.region);
+    if (out_prod && psz > 0)   snprintf(out_prod, psz, "%s", entry.prod);
     return true;
 }
 
@@ -1728,6 +1807,7 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             if (e && e->path && e->path[0])
             {
                 game_settings_modal(px, e);
+                s_meta_cache.clear();
                 s_meta.sel = -1;   // refresh CUSTOM badge
                 prev_btns = ~0u;
                 s_touch_was = true;
@@ -1764,6 +1844,13 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             }
             chosen = true;
             break;
+        }
+        const unsigned now_ms = (unsigned)OSTicksToMilliseconds(OSGetSystemTime());
+        if (!picker_core_view()->options && !picker_core_view()->help &&
+            s_meta.sel >= 0 && !s_meta.detailed_loaded && (int)(now_ms - s_meta_due_ms) >= 0)
+        {
+            load_meta_details();
+            first = true;
         }
         OSCalendarTime ct;
         OSTicksToCalendarTime(OSGetTime(), &ct);

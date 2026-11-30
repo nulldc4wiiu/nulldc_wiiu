@@ -10,7 +10,7 @@
 #include <string>
 
 #define NULLDC_REPORT_URL     "https://nulldc-wiiu-reports.claudiopervilla.workers.dev"
-#define NULLDC_REPORT_VERSION "v0.800-U2.3"
+#define NULLDC_REPORT_VERSION "v0.800-U2.3.1"
 #define NULLDC_REPORT_PATH    "fs:/vol/external01/wiiu/nulldc/crash_report.txt"
 
 namespace
