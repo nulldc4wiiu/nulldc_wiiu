@@ -31,7 +31,8 @@ Requires a Wii U running the Aroma homebrew environment.
 1. Copy `nulldc.wuhb` to `sd:/wiiu/apps/nulldc/`.
 2. Put the BIOS files `dc_boot.bin` and `dc_flash.bin` in `sd:/wiiu/nulldc/data/`.
 3. Put each game in a folder of its own under `sd:/wiiu/nulldc/`, for example
-   `sd:/wiiu/nulldc/soulcalibur/Soulcalibur (USA).gdi` with its track files beside it.
+   `sd:/wiiu/nulldc/soulcalibur/Soulcalibur (USA).gdi` with its track files beside it. `.gdi`, `.cue` (Redump,
+   with its `.bin` files), `.chd`, `.cdi`, `.mds` and `.elf` work.
 4. Launch **nullDC** from the Wii U Menu and pick a game.
 
 Files under `sd:/wiiu/nulldc/`:
@@ -105,6 +106,8 @@ See [BUILDING-WiiU.md](wiiu/BUILDING-WiiU.md).
 - **wut** (Wii U toolchain & library) — the devkitPro / wut team.
 - **CafeGLSL** — the shader compiler used to build the GX2 shaders.
 - **Roboto font** — The Roboto Project Authors; see `THIRD-PARTY-NOTICES.txt`.
+- **libchdr** (Romain Tisserand and contributors), with the LZMA SDK, miniz and Zstandard, for `.chd` discs; see
+  `THIRD-PARTY-NOTICES.txt`.
 - **Wii U port & optimizations** — perfcrash26, with Claude (see below).
 - **Release, support & testing** — ClaudiWolf2056: owns the release, general support, onboarding and testing.
 
