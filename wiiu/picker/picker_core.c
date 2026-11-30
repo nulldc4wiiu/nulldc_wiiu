@@ -375,6 +375,15 @@ void picker_core_set_opt_sel(int idx)
         g_view.opt_sel = idx;
 }
 
+void picker_core_set_help(int page)
+{
+    const int pages = picker_core_help_pages();
+    if (page == 0 && g_count > 0)
+        g_view.help = 0;
+    else if (page >= 1 && page <= pages)
+        g_view.help = page;
+}
+
 void picker_core_reset_options(void)
 {
     static char text[8192];
@@ -471,11 +480,17 @@ int picker_core_input(unsigned b, unsigned ms)
         return PICKER_NONE;
     }
     if (g_view.help) {
-        /* help steps through the pages and back to the list; accept goes back to the list (with nothing at all to
-           list, it leaves, as FBNeo's picker returns NULL) */
+        const int pages = picker_core_help_pages();
         if (pressed & PICKER_BTN_HELP)
-            g_view.help = g_view.help < picker_core_help_pages() ? g_view.help + 1 : (g_count ? 0 : 1);
-        else if (pressed & PICKER_BTN_ACCEPT) {
+            g_view.help = g_view.help < pages ? g_view.help + 1 : (g_count ? 0 : 1);
+        else if (pressed & PICKER_BTN_PAGE_DOWN)
+            g_view.help = g_view.help < pages ? g_view.help + 1 : 1;
+        else if (pressed & (PICKER_BTN_PAGE_UP | PICKER_BTN_PREV))
+            g_view.help = g_view.help > 1 ? g_view.help - 1 : pages;
+        else if (pressed & PICKER_BTN_BACK) {
+            if (g_count)
+                g_view.help = 0;
+        } else if (pressed & PICKER_BTN_ACCEPT) {
             if (!g_count)
                 return PICKER_QUIT;
             g_view.help = 0;
@@ -527,17 +542,34 @@ const picker_entry *picker_core_selected(void) { return picker_core_entry(g_view
 
 /* ---- text ---- */
 
-int picker_core_help_pages(void) { return g_cfg->controls && g_cfg->controls[0] ? 2 : 1; }
+int picker_core_help_pages(void)
+{
+    int p = 1;
+    if (g_cfg->controls && g_cfg->controls[0]) p++;
+    if (g_cfg->troubleshoot && g_cfg->troubleshoot[0]) p++;
+    if (g_cfg->optimize && g_cfg->optimize[0]) p++;
+    return p;
+}
 
 int picker_core_help_lines(const char **lines, int max)
 {
     static char l[10][300];
     int n = 0;
-    if (g_view.help == 2 && g_cfg->controls) {
-        const char *const *c;
-        for (c = g_cfg->controls; *c && n < max; c++)
-            lines[n++] = *c;
-        return n;
+    if (g_view.help >= 2) {
+        const char *const *pages[3] = { g_cfg->controls, g_cfg->troubleshoot, g_cfg->optimize };
+        int page_idx = 1;
+        int p;
+        for (p = 0; p < 3; p++) {
+            if (pages[p] && pages[p][0]) {
+                page_idx++;
+                if (page_idx == g_view.help) {
+                    const char *const *c;
+                    for (c = pages[p]; *c && n < max; c++)
+                        lines[n++] = *c;
+                    return n;
+                }
+            }
+        }
     }
     const char *const *e;
     char exts[96] = "";

@@ -87,6 +87,10 @@ u32 read_buttons()
             b |= PICKER_BTN_ACCEPT;
         else if (in_opts && (active & VPAD_BUTTON_LEFT))
             b |= PICKER_BTN_PREV;
+        else if (in_help && (active & VPAD_BUTTON_RIGHT))
+            b |= PICKER_BTN_PAGE_DOWN;
+        else if (in_help && (active & VPAD_BUTTON_LEFT))
+            b |= PICKER_BTN_PAGE_UP;
         else if (!in_opts && !in_help && (active & VPAD_BUTTON_RIGHT))
             b |= PICKER_BTN_GAME_CFG;
         else if (active & VPAD_BUTTON_B)
@@ -125,9 +129,9 @@ u32 read_buttons()
         if ((p.core & 0x0008) || (classic && (p.exp & 0x0010)))
             b |= PICKER_BTN_ACCEPT;
         if (classic && (p.exp & 0x8000))
-            b |= in_opts ? PICKER_BTN_ACCEPT : (!in_help ? PICKER_BTN_GAME_CFG : 0);
-        if (classic && (p.exp & 0x0002) && in_opts)
-            b |= PICKER_BTN_PREV;
+            b |= in_opts ? PICKER_BTN_ACCEPT : (in_help ? PICKER_BTN_PAGE_DOWN : PICKER_BTN_GAME_CFG);
+        if (classic && (p.exp & 0x0002))
+            b |= in_opts ? PICKER_BTN_PREV : (in_help ? PICKER_BTN_PAGE_UP : 0);
         if ((p.core & 0x0002) || (classic && (p.exp & 0x0020)))
             b |= PICKER_BTN_HELP;
         if ((p.core & 0x0001) || (classic && (p.exp & 0x0008)))
@@ -406,6 +410,36 @@ void draw_action_btn(u32 *px, u32 x, u32 y, u32 w, u32 h, const char *label, boo
     text_px(px, tx, ty, x + w - 4, label, HILITE);
 }
 
+// pure-code Dreamcast GD-ROM emblem (no external images required)
+void draw_disc_emblem(u32 *px, int cx, int cy, int r_outer, u32 ring_col, u32 inner_col)
+{
+    const int r2_out = r_outer * r_outer;
+    const int r2_rim = (r_outer - 5) * (r_outer - 5);
+    const int r2_mid_hi = 15 * 15;
+    const int r2_mid_lo = 11 * 11;
+    const int r2_hub = 6 * 6;
+    for (int dy = -r_outer; dy <= r_outer; dy++)
+    {
+        const int py = cy + dy;
+        if (py < 0 || py >= (int)H) continue;
+        for (int dx = -r_outer; dx <= r_outer; dx++)
+        {
+            const int pxx = cx + dx;
+            if (pxx < 0 || pxx >= (int)W) continue;
+            const int d2 = dx * dx + dy * dy;
+            if (d2 > r2_out) continue;
+            if (d2 >= r2_rim)
+                px[py * W + pxx] = ring_col;
+            else if (d2 <= r2_hub)
+                px[py * W + pxx] = BG_BAR;
+            else if (d2 <= r2_mid_hi && d2 >= r2_mid_lo)
+                px[py * W + pxx] = inner_col;
+            else
+                px[py * W + pxx] = CARD_BG;
+        }
+    }
+}
+
 void draw_header_status(u32 *px)
 {
     fill_rect(px, 0, 0, W, 56, BG_BAR);
@@ -517,21 +551,62 @@ void draw(u32 *px)
         fill_rect(px, card_x, card_y, card_w, card_h, CARD_BG);
         draw_border(px, card_x, card_y, card_w, card_h, 1, CARD_BORDER);
 
+        // Top tab bar for Help pages (clickable via GamePad touch)
+        const int pages = picker_core_help_pages();
+        static const char *const tab_names[4] = { "1. Setup", "2. Controls", "3. Fixes", "4. Tuning" };
+        fill_rect(px, card_x + 1, card_y + 1, card_w - 2, 42, CARD_ALT);
+        fill_rect(px, card_x + 1, card_y + 43, card_w - 2, 1, CARD_BORDER);
+        const u32 tab_w = (card_w - 2) / (u32)(pages > 0 ? pages : 1);
+        for (int p = 1; p <= pages && p <= 4; p++)
+        {
+            const u32 tx = card_x + 1 + (u32)(p - 1) * tab_w;
+            const bool active = (v.help == p);
+            if (active)
+            {
+                fill_rect(px, tx, card_y + 1, tab_w, 42, ROW_SEL);
+                fill_rect(px, tx, card_y + 39, tab_w, 4, ACCENT_ORANGE);
+            }
+            const u32 tw = text_width(tab_names[p - 1]);
+            text_px(px, tx + (tab_w > tw ? (tab_w - tw) / 2 : 8), card_y + 8, tx + tab_w - 6,
+                    tab_names[p - 1], active ? HILITE : DIM);
+        }
+
         const char *lines[16];
         const int n = picker_core_help_lines(lines, 16);
-        u32 py = card_y + 18;
-        for (int i = 0; i < n && py + FONT_LINE < card_y + card_h - 12; i++)
+        u32 py = card_y + 56;
+        for (int i = 0; i < n && py + FONT_LINE < card_y + card_h - 10; i++)
         {
-            const u32 col = (i == 0) ? ACCENT_ORANGE : (strstr(lines[i], "BIOS NOT FOUND") ? WARN_COL : FG);
-            const u32 used = text_wrapped_box(px, card_x + 20, py, card_w - 40, 4, lines[i], col);
-            py += used * FONT_LINE + (i == 0 ? 12 : 4);
+            const char *s = lines[i];
+            if (i == 0)
+            {
+                const u32 used = text_wrapped_box(px, card_x + 20, py, card_w - 40, 2, s, ACCENT_ORANGE);
+                py += used * FONT_LINE + 8;
+            }
+            else if (s[0] == '[')
+            {
+                const char *close = strchr(s, ']');
+                if (close && close[1] == ' ')
+                {
+                    std::string tag(s, (size_t)(close - s + 1));
+                    const u32 tw = text_width(tag.c_str());
+                    text_px(px, card_x + 20, py, card_x + 20 + tw + 4, tag.c_str(), ACCENT_BLUE);
+                    const u32 used = text_wrapped_box(px, card_x + 28 + tw, py, card_w - 48 - tw, 2, close + 2, FG);
+                    py += used * FONT_LINE + 4;
+                    continue;
+                }
+                const u32 used = text_wrapped_box(px, card_x + 20, py, card_w - 40, 2, s, FG);
+                py += used * FONT_LINE + 4;
+            }
+            else
+            {
+                const u32 col = strstr(s, "BIOS NOT FOUND") ? WARN_COL : FG;
+                const u32 used = text_wrapped_box(px, card_x + 20, py, card_w - 40, 3, s, col);
+                py += used * FONT_LINE + 4;
+            }
         }
-        char foot[64], pg[24];
-        const int pages = picker_core_help_pages();
-        snprintf(foot, sizeof(foot), "%s   %s", v.help < pages ? "Y: Next Page" : "Y: Close Help",
-                 v.count ? "A: Back to Games" : "A: Quit");
+        char pg[24];
         snprintf(pg, sizeof(pg), "Page %d / %d", v.help, pages);
-        draw_footer(px, foot, pg);
+        draw_footer(px, "Left/Right or L/R: Switch Tab   Y: Next   B / A: Back to Games", pg);
     }
     else
     {
@@ -578,18 +653,18 @@ void draw(u32 *px)
         {
             refresh_meta(v.sel, sel_e);
 
-            // Top art banner placeholder (ready for Phase 3 Box Art covers)
-            const u32 art_x = rx + 14, art_y = ry + 14, art_w = rw - 28, art_h = 112;
+            // Top Dreamcast disc banner (pure-code emblem, no external images)
+            const u32 art_x = rx + 14, art_y = ry + 14, art_w = rw - 28, art_h = 104;
             fill_rect(px, art_x, art_y, art_w, art_h, CARD_ALT);
             draw_border(px, art_x, art_y, art_w, art_h, 1, CARD_BORDER);
             fill_rect(px, art_x, art_y + art_h - 4, art_w, 4, s_meta.wince ? WARN_COL : ACCENT_ORANGE);
-            const char *hero = s_meta.is_bios ? "SEGA DREAMCAST" : s_meta.ext.c_str();
-            const u32 hw = text_width(hero);
-            text_px(px, art_x + (art_w > hw ? (art_w - hw) / 2 : 8), art_y + 32, art_x + art_w - 8, hero, HILITE);
-            const char *sub_hero = s_meta.is_bios ? "System BIOS & VMU" :
-                                   (s_meta.multidisc ? "Multi-Disc Set" : "Dreamcast Disc Image");
-            const u32 shw = text_width(sub_hero);
-            text_px(px, art_x + (art_w > shw ? (art_w - shw) / 2 : 8), art_y + 66, art_x + art_w - 8, sub_hero, DIM);
+            const u32 emb_col = s_meta.wince ? WARN_COL : (s_meta.is_bios ? ACCENT_BLUE : ACCENT_ORANGE);
+            draw_disc_emblem(px, (int)(art_x + 44), (int)(art_y + art_h / 2 - 2), 26, emb_col, ACCENT_BLUE);
+            const char *hero = s_meta.is_bios ? "DREAMCAST BIOS" : s_meta.ext.c_str();
+            text_px(px, art_x + 84, art_y + 22, art_x + art_w - 10, hero, HILITE);
+            const char *sub_hero = s_meta.is_bios ? "VMU & System Settings" :
+                                   (s_meta.multidisc ? "Multi-Disc Game" : "Dreamcast Disc");
+            text_px(px, art_x + 84, art_y + 54, art_x + art_w - 10, sub_hero, DIM);
 
             // Full wrapped title
             u32 cy = art_y + art_h + 14;
@@ -630,8 +705,21 @@ void draw(u32 *px)
                 }
             }
 
-            // Active quick profile summary pinned above action buttons
+            // Contextual 1-line helper tip (shown only if there is room above the bottom summary)
             const u32 sum_y = ry + rh - 176;
+            if (cy + FONT_LINE + 4 < sum_y)
+            {
+                const char *tip = s_meta.is_bios ? "Tip: Format or free VMU space here" :
+                                  (s_meta.has_ipbin && !s_meta.vga_ok) ? "Fix: Right -> Video cable: Composite" :
+                                  s_meta.multidisc ? "Tip: Swap discs in HOME menu" :
+                                  s_meta.has_cfg ? "Custom per-game settings active" :
+                                  "Tip: Press Right for per-game setup";
+                const u32 tip_col = (s_meta.has_ipbin && !s_meta.vga_ok) ? WARN_COL :
+                                    s_meta.has_cfg ? OK_COL : DIM;
+                text_px(px, rx + 16, cy, rx + rw - 16, tip, tip_col);
+            }
+
+            // Active quick profile summary pinned above action buttons
             fill_rect(px, rx + 14, sum_y, rw - 28, 1, CARD_BORDER);
             char cfg1[64], cfg2[64];
             snprintf(cfg1, sizeof(cfg1), "3D: %s  |  %s", picker_core_option_value(2),
@@ -904,7 +992,35 @@ static void setup(const char *home)
         "  players 2-4: controllers 2-4",
         nullptr,
     };
+    static const char *const troubleshoot[] = {
+        "Common Game Fixes & FAQ",
+        "[AV Cable Error] JoJo's/KOF99: Right -> Video cable: Composite/RGB",
+        "[Slow Loads] Atomiswave/Crazy Taxi: Options -> Disc speed: instant",
+        "[Freezes/Blue Screen] Try Fast memory: off & Faster CPU code: off",
+        "[Windows CE] Sega Rally 2 / RE2 are unsupported and freeze Wii U",
+        "[2 Players] Enable '1st pad as Player 2' in Options or Quick menu",
+        "[Multi-Disc] Name files '(Disc 1)/(Disc 2)' in 1 folder; swap in HOME",
+        "[VMU Full / Save] Open 'Dreamcast menu (no disc)' -> File -> VMU",
+        "[No BIOS/Games] BIOS in sd:/wiiu/nulldc/data/ (all lowercase)",
+        "[Formats] Extracted .gdi, .cdi, .mds, .elf (no .chd/.zip yet)",
+        nullptr,
+    };
+    static const char *const optimize[] = {
+        "Performance, Optimization & Tips",
+        "[Heavy 3D FPS] DOA2/Soulcalibur: set 3D resolution -> 640x480",
+        "[Steady Speed] Enable Frameskip -> auto on demanding arenas",
+        "[Capcom 2D] MvC2/CvS2 drops: Render IRQ timing -> on (hw-like)",
+        "[Audio Gaps] Sound buffer -> 100 ms; Slow sound -> keeps pitch",
+        "[Per-Game Config] Press Right on any game to tune only that title",
+        "[Factory Reset] Press Y inside Options to restore defaults safely",
+        "[Fast-Forward] Hold '-' in-game, or latch in HOME -> Quick menu",
+        "[Save States] 4 slots + Undo in HOME menu (power-cut safe)",
+        "[Bug Reports] Save Slot 1 at bug + Quit cleanly for benchmarks.txt",
+        nullptr,
+    };
     cfg.controls = controls;
+    cfg.troubleshoot = troubleshoot;
+    cfg.optimize = optimize;
     cfg.options = options;
     cfg.n_options = options_count();
     picker_core_init(&cfg);
@@ -1386,8 +1502,24 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             const picker_view &cur = *picker_core_view();
             if (cur.help)
             {
-                btns |= PICKER_BTN_HELP;
-                pressed |= PICKER_BTN_HELP;
+                const int pages = picker_core_help_pages();
+                const int card_x = (int)MARGIN, card_w = (int)(W - MARGIN * 2);
+                if (tap.y >= 68 && tap.y < 112 && tap.x >= card_x && tap.x < card_x + card_w && pages > 0)
+                {
+                    const int tab_w = card_w / pages;
+                    const int p = (tap.x - card_x) / (tab_w > 0 ? tab_w : 1) + 1;
+                    picker_core_set_help(p <= pages ? p : pages);
+                }
+                else if (tap.y >= (int)(H - 48))
+                {
+                    btns |= PICKER_BTN_BACK;
+                    pressed |= PICKER_BTN_BACK;
+                }
+                else
+                {
+                    btns |= PICKER_BTN_HELP;
+                    pressed |= PICKER_BTN_HELP;
+                }
             }
             else if (cur.options)
             {

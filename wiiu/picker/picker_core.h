@@ -54,8 +54,10 @@ typedef struct {
     int n_extras;
     const char *help_extra;     /* optional extra help line (e.g. where the BIOS or cores go), or NULL */
     const char *warning;        /* optional problem to show first (e.g. "BIOS not found"), or NULL: opens help */
-    const char *const *controls;   /* optional second help page: the emulator's controls, NULL-terminated */
-    const picker_option *options;  /* the options page (PICKER_BTN_OPTIONS), or NULL */
+    const char *const *controls;     /* optional page 2: controls, NULL-terminated */
+    const char *const *troubleshoot; /* optional page 3: common game fixes & FAQ, NULL-terminated */
+    const char *const *optimize;     /* optional page 4: optimization & tuning tips, NULL-terminated */
+    const picker_option *options;    /* the options page (PICKER_BTN_OPTIONS), or NULL */
     int n_options;
 } picker_cfg;
 
@@ -102,6 +104,7 @@ void picker_core_select_name(const char *name);
 /* Direct selection helpers (used by GamePad touch). */
 void picker_core_set_sel(int idx);
 void picker_core_set_opt_sel(int idx);
+void picker_core_set_help(int page);
 /* Restores all global options to defaults and updates config.txt safely. */
 void picker_core_reset_options(void);
 
