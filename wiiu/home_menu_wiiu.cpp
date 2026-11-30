@@ -20,7 +20,9 @@
 #include <vector>
 #include <string>
 #include <stdint.h>
+#include "report_wiiu.h"
 
+void wiiu_save_session_report(const char *type, const char *reason);   // main_wiiu.cpp
 extern "C" bool wiiu_home_held();                                   // ogc_compat.cpp
 extern "C" bool wiiu_ffwd_held();
 extern "C" bool wiiu_quit_combo_held();
@@ -613,8 +615,47 @@ static bool states_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, bool 
     }
 }
 
+static void send_report_with_ui(std::vector<uint32_t> &px, uint32_t w, uint32_t h,
+                                const char *title, char *status_out, size_t status_sz)
+{
+    const char *const busy_row[] = { "Sending anonymous report..." };
+    wiiu_menu_draw(px.data(), title, busy_row, 1, 0, "Connecting over Wi-Fi (max 6 seconds)...");
+    wiiu_gx2_show_menu(px.data(), w, h);
+    wiiu_gx2_frame();
+    wiiu_report_send(status_out, status_sz);
+}
+
+static void report_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, bool *home)
+{
+    int sel = 0;
+    std::string status = "Voluntary & anonymous: sends ONLY game name, FPS, active options, and last log lines (no console ID, BIOS, or saves).";
+    const char *const rows[] = {
+        "Send anonymous FPS / bug report (Wi-Fi)",
+        "Save report to SD only (crash_report.txt)",
+        "Back"
+    };
+    for (;;)
+    {
+        const int r = run_page(px, w, h, 3, sel, [&](uint32_t *p, int s) {
+            wiiu_menu_draw(p, "Send Report", rows, 3, s, status.c_str());
+        }, home);
+        if (r < 0 || r == 2)
+            return;
+        sel = r;
+        wiiu_save_session_report("SESSION", "Manual FPS / bug report from HOME menu");
+        if (r == 0)
+        {
+            char msg[160] = "";
+            send_report_with_ui(px, w, h, "Send Report", msg, sizeof(msg));
+            status = msg;
+        }
+        else
+            status = "Saved locally to sd:/wiiu/nulldc/crash_report.txt.";
+    }
+}
+
 // the menu: returns what the main loop should do (1 the game list, 2 the Wii U Menu, 3 restart the game)
-enum { ROW_RESUME, ROW_STATES, ROW_DISC, ROW_QUICK, ROW_REMAP, ROW_GAME_SETTINGS, ROW_ALL_SETTINGS, ROW_RESTART, ROW_PICKER, ROW_QUIT };
+enum { ROW_RESUME, ROW_STATES, ROW_DISC, ROW_QUICK, ROW_REMAP, ROW_GAME_SETTINGS, ROW_ALL_SETTINGS, ROW_REPORT, ROW_RESTART, ROW_PICKER, ROW_QUIT };
 static int run_menu()
 {
     struct Row { int id; const char *label, *help; };
@@ -626,6 +667,8 @@ static int run_menu()
           "This game's own settings, over the ones for all games. Most take effect at the next start." },
         { ROW_ALL_SETTINGS, "Settings for all games",
           "The settings every game starts with (the game list's options page). Most take effect at the next start." },
+        { ROW_REPORT, "Send FPS / bug report (Wi-Fi)",
+          "Voluntarily send an anonymous FPS/log snapshot to help improve nullDC4WiiU, or save it to SD." },
         { ROW_RESTART, "Restart the game", "Starts this game again from the Dreamcast's boot, as if switched off and on." },
         { ROW_PICKER, "Quit to the game list", "Stops the game and goes back to the list of games." },
         { ROW_QUIT, "Quit to the Wii U Menu", "Stops the game and goes back to the Wii U Menu." } };
@@ -693,6 +736,13 @@ static int run_menu()
                 break;   // a swap is under way: back to the game to see it
             continue;
         }
+        if (id == ROW_REPORT)
+        {
+            report_page(px, w, h, &home);
+            if (home)
+                break;
+            continue;
+        }
         result = id;
         break;
     }
@@ -719,6 +769,8 @@ int wiiu_crash_menu(const char *why)
     struct Row { int id; const char *label, *help; };
     const Row rows[] = {
         { ROW_PICKER, "Quit to the game list", why },
+        { ROW_REPORT, "Send anonymous crash report (Wi-Fi)", "Voluntarily sends game name, options, and last log lines to developers (saved to crash_report.txt)." },
+        { ROW_RESUME, "Ignore and resume (if false alarm)", "Use this if the game was just on a long loading screen." },
         { ROW_RESTART, "Restart the game", why },
         { ROW_QUIT, "Quit to the Wii U Menu", why } };
     const int n = (int)(sizeof(rows) / sizeof(rows[0]));
@@ -731,15 +783,29 @@ int wiiu_crash_menu(const char *why)
     printf("[guard] crash page open: %s\n", why);
     wiiu_emu_pause(true);
     wiiu_rumble_stop();
-    int sel = 0, r;
-    do
+    int sel = 0, result = ROW_PICKER;
+    std::string report_status;
+    for (;;)
     {
         bool home = false;
-        r = run_page(px, w, h, n, sel, [&](uint32_t *p, int s) {
-            wiiu_menu_draw(p, "The game crashed", labels, n, s, rows[s].help);
+        const int r = run_page(px, w, h, n, sel, [&](uint32_t *p, int s) {
+            const char *h_txt = (rows[s].id == ROW_REPORT && !report_status.empty())
+                                    ? report_status.c_str()
+                                    : rows[s].help;
+            wiiu_menu_draw(p, "The game crashed", labels, n, s, h_txt);
         }, &home);
-    } while (r < 0);
-    const int result = rows[r].id;
+        if (r < 0)
+            continue;
+        if (rows[r].id == ROW_REPORT)
+        {
+            char msg[160] = "";
+            send_report_with_ui(px, w, h, "The game crashed", msg, sizeof(msg));
+            report_status = msg;
+            continue;
+        }
+        result = rows[r].id;
+        break;
+    }
     wiiu_gx2_hide_ui();
     label_now.clear();
     if (result == ROW_RESTART)

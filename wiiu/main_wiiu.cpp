@@ -43,6 +43,7 @@
 #include "dc/sh4/sh4_registers.h"
 #include "dc/sh4/rec_v2/ngen.h"
 #include "wiiu_codegen.h"
+#include "report_wiiu.h"
 
 #define NULLDC_HOME "fs:/vol/external01/wiiu/nulldc/"
 static const char home[] = NULLDC_HOME;   // the BIOS files (data/) and relative file= paths
@@ -417,6 +418,7 @@ static bool log_own_line(const std::string &line)
 static void log_line(const std::string &line)
 {
     OSReport("%s\n", line.c_str());
+    wiiu_report_log_push(line.c_str());
     if (!log_file || log_full)
         return;
     const OSTime now = OSGetSystemTime();
@@ -765,10 +767,23 @@ int wiiu_crash_menu(const char *why);   // home_menu_wiiu.cpp
 // - after the game has drawn, the CPU is outside main RAM's cached window (8c000000-8cffffff, where games and the
 //   BIOS's system calls run) and nothing is drawn, GUARD_STUCK_SECONDS samples in a row: Plasma Sword was found
 //   spinning at 0000011c (boot ROM) and 0c000008 that way
+std::string wiiu_game_name(const char *path);   // picker_wiiu.cpp
+extern volatile int wiiu_disc_reader_state;     // disc_cache_wiiu.cpp: >0 while disc read is active
+static OSTime s_emu_start_time = 0;
+
+void wiiu_save_session_report(const char *type, const char *reason)
+{
+    const int secs = s_emu_start_time ? (int)OSTicksToSeconds(OSGetSystemTime() - s_emu_start_time) : 0;
+    const std::string gname = wiiu_game_name(selectedFilePath);
+    wiiu_report_save(type, reason, gname.c_str(), (u32)next_pc, secs, wiiu_renders, wiiu_vblanks,
+                     wiiu_rt_width, g_fastmem_preset, g_gdrom_delay, g_cable_preset,
+                     g_frameskip_preset, g_render_delay_preset);
+}
+
 int wiiu_crash_guard = 1;
 extern volatile unsigned g_guest_bad_access;   // dc/dc.cpp
 extern volatile bool g_guest_reset_requested;
-static const u32 GUARD_BAD_PER_S = 1000, GUARD_SECONDS = 3, GUARD_STUCK_SECONDS = 5;
+static const u32 GUARD_BAD_PER_S = 1000, GUARD_SECONDS = 3, GUARD_STUCK_SECONDS = 18;
 // seconds: the run's clock. A crashed game can hold this loop up for many seconds at a time (Star Gladiator 2 spent
 // 16 s in one DMA over unmapped addresses), so the rules count the seconds that passed, not the calls
 static const char *crash_guard_tick(u32 renders, u32 pc, int seconds)
@@ -798,8 +813,10 @@ static const char *crash_guard_tick(u32 renders, u32 pc, int seconds)
         else
             reset_secs += passed;
     }
-    const bool outside = ((pc >> 24) & 0xff) != 0x8c && ((pc >> 24) & 0xff) != 0xac;   // not main RAM (cached, uncached)
-    if (renders > 0 && outside && (stuck_secs == 0 || renders == stuck_renders))
+    // Allow P0 (0x0c), P1 (0x8c) and P2 (0xac) main RAM windows, and never count while GD-ROM is actively reading
+    const u32 hi = (pc >> 24) & 0xff;
+    const bool outside = hi != 0x8c && hi != 0xac && hi != 0x0c;
+    if (renders > 0 && outside && wiiu_disc_reader_state == 0 && (stuck_secs == 0 || renders == stuck_renders))
     {
         if (!stuck_secs)
             stuck_renders = renders;
@@ -821,6 +838,7 @@ static const char *crash_guard_tick(u32 renders, u32 pc, int seconds)
                pc, new_bad, (int)reset_watch, stuck_secs, why);
         void wiiu_log_flush();
         wiiu_log_flush();
+        wiiu_save_session_report("CRASH", why);
     }
     return why;
 }
@@ -887,6 +905,12 @@ int main(int argc, char **argv)
     marker("main");
     WHBProcInit();
     marker("procui");
+    if (!log_lock_ready)
+    {
+        OSInitMutex(&log_lock);
+        log_lock_ready = true;
+    }
+    wiiu_report_init();
     devoptab_list[STD_OUT] = &log_devoptab;
     devoptab_list[STD_ERR] = &log_devoptab;
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1091,6 +1115,7 @@ static int app_main()
         OSResumeThread(&thread);
     }
     OSTime start = OSGetSystemTime();
+    s_emu_start_time = start;
     int last_report = -1;
     bool done = false;
     if (video)

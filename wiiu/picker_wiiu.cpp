@@ -29,7 +29,9 @@ extern "C" int wiiu_pad_shift;   // ogc_compat.cpp
 static bool s_bios_ok = false;
 static std::string settings_home;
 std::string wiiu_game_settings_path(const char *game_path);
-static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_vga, char *out_region, size_t rsz);
+static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_vga,
+                               char *out_region, size_t rsz, char *out_prod = nullptr, size_t psz = 0);
+static int auto_compat_option(const char *path, int opt_id, const char **out_reason = nullptr);
 
 namespace
 {
@@ -330,12 +332,14 @@ struct GameMeta
     bool is_bios;
     bool multidisc;
     bool has_cfg;
+    bool has_autofix;
     bool has_ipbin;
     bool wince;
     bool vga_ok;
     char region[24];
+    char prod_id[16];
 };
-GameMeta s_meta = { -1, "", "", false, false, false, false, false, true, "" };
+GameMeta s_meta = { -1, "", "", false, false, false, false, false, false, true, "", "" };
 
 void refresh_meta(int sel, const picker_entry *e)
 {
@@ -352,6 +356,7 @@ void refresh_meta(int sel, const picker_entry *e)
     s_meta.wince = false;
     s_meta.vga_ok = true;
     s_meta.region[0] = 0;
+    s_meta.has_autofix = false; s_meta.prod_id[0] = 0;
 
     if (s_meta.is_bios)
     {
@@ -374,7 +379,10 @@ void refresh_meta(int sel, const picker_entry *e)
         s_meta.has_cfg = true;
     }
     if (s_meta.ext == "GDI")
-        s_meta.has_ipbin = inspect_gdi_header(e->path, &s_meta.wince, &s_meta.vga_ok, s_meta.region, sizeof(s_meta.region));
+        s_meta.has_ipbin = inspect_gdi_header(e->path, &s_meta.wince, &s_meta.vga_ok,
+                                              s_meta.region, sizeof(s_meta.region),
+                                              s_meta.prod_id, sizeof(s_meta.prod_id));
+    s_meta.has_autofix = (auto_compat_option(e->path, 12) >= 0 || auto_compat_option(e->path, 14) >= 0);
 }
 
 int picker_list_rows()
@@ -543,7 +551,7 @@ void draw(u32 *px)
 
         char cnt[24];
         snprintf(cnt, sizeof(cnt), "%d / %d", v.opt_sel + 1, n);
-        draw_footer(px, "A / Left-Right: Change   Y: Reset Defaults   B / X: Back", cnt);
+        draw_footer(px, "A / Left-Right: Change   Y: Profiles / Reset   B / X: Back", cnt);
     }
     else if (v.help)
     {
@@ -677,6 +685,8 @@ void draw(u32 *px)
                 bx += draw_badge(px, bx, cy, "MULTI-DISC", BADGE_BG, ACCENT_BLUE) + 8;
             if (s_meta.has_cfg && bx + 95 < rx + rw - 12)
                 draw_badge(px, bx, cy, "CUSTOM", OK_BG, OK_COL);
+            else if (s_meta.has_autofix && bx + 100 < rx + rw - 12)
+                draw_badge(px, bx, cy, "AUTO-FIX", OK_BG, OK_COL);
             cy += FONT_LINE + 14;
 
             // IP.BIN compatibility info (when available for GDI)
@@ -709,11 +719,11 @@ void draw(u32 *px)
             const u32 sum_y = ry + rh - 176;
             if (cy + FONT_LINE + 4 < sum_y)
             {
-                const char *tip = s_meta.is_bios ? "Tip: Format or free VMU space here" :
-                                  (s_meta.has_ipbin && !s_meta.vga_ok) ? "Fix: Right -> Video cable: Composite" :
-                                  s_meta.multidisc ? "Tip: Swap discs in HOME menu" :
-                                  s_meta.has_cfg ? "Custom per-game settings active" :
-                                  "Tip: Press Right for per-game setup";
+                const char *tip = s_meta.is_bios ? "Format or manage VMU here" :
+                                  s_meta.has_cfg ? "Custom per-game config active" :
+                                  s_meta.has_autofix ? "Auto-fix enabled for this game" :
+                                  s_meta.multidisc ? "Swap discs in HOME menu" :
+                                  "Right: Per-game settings";
                 const u32 tip_col = (s_meta.has_ipbin && !s_meta.vga_ok) ? WARN_COL :
                                     s_meta.has_cfg ? OK_COL : DIM;
                 text_px(px, rx + 16, cy, rx + rw - 16, tip, tip_col);
@@ -1143,6 +1153,44 @@ bool wiiu_settings_set(const std::string &path, const char *key, const char *val
 // config.txt (all games): through picker_core's own file, so the picker shows the same values
 std::string wiiu_config_path() { return settings_home + "config.txt"; }
 
+static int auto_compat_option(const char *path, int opt_id, const char **out_reason)
+{
+    if (!path || !*path)
+        return -1;
+    bool wince = false, vga_ok = true;
+    char prod[16] = "";
+    const bool has_ip = inspect_gdi_header(path, &wince, &vga_ok, nullptr, 0, prod, sizeof(prod));
+
+    // Auto-Composite for Non-VGA games (IP.BIN bit 4 == 0, plus CDI filename fallback)
+    if (opt_id == 12)
+    {
+        if (has_ip && !vga_ok)
+        {
+            if (out_reason) *out_reason = "IP.BIN Non-VGA";
+            return 1;   // Composite
+        }
+        if (strcasestr(path, "JoJo") || strcasestr(path, "KOF 99") || strcasestr(path, "Fighters 99") ||
+            strcasestr(path, "Fighters '99") || !strncmp(prod, "T1209", 5) || !strncmp(prod, "T1203", 5) ||
+            !strncmp(prod, "T3101", 5) || !strncmp(prod, "T3104", 5))
+        {
+            if (out_reason) *out_reason = "Non-VGA title";
+            return 1;   // Composite
+        }
+    }
+    // Auto Render IRQ timing for Capcom 2D fighters
+    if (opt_id == 14)
+    {
+        if (strcasestr(path, "Marvel vs") || strcasestr(path, "MvC2") ||
+            strcasestr(path, "Capcom vs. SNK 2") || strcasestr(path, "Capcom vs SNK 2") || strcasestr(path, "CvS2") ||
+            !strncmp(prod, "T1215", 5) || !strncmp(prod, "T1249", 5))
+        {
+            if (out_reason) *out_reason = "Capcom 2D timing";
+            return 1;   // on (hw-like)
+        }
+    }
+    return -1;
+}
+
 static void apply_game_overrides(bool log)
 {
     if (!selectedFilePath[0])
@@ -1152,8 +1200,23 @@ static void apply_game_overrides(bool log)
     {
         if (!wiiu_option_per_game(i) || options[i].transient)
             continue;
+        // 1) Automatic compatibility rule (only when user hasn't set a manual override)
         const std::string v = wiiu_settings_get(gpath, options[i].key);
-        const int idx = v.empty() ? -1 : option_index(i, v.c_str());
+        if (v.empty())
+        {
+            const char *why = nullptr;
+            const int auto_idx = auto_compat_option(selectedFilePath, i, &why);
+            if (auto_idx >= 0)
+            {
+                picker_core_set_option(i, auto_idx);
+                if (log)
+                    printf("[auto-cfg] %s: %s=%s (%s)\n", wiiu_game_name(selectedFilePath).c_str(),
+                           options[i].key, options[i].values[auto_idx], why ? why : "auto");
+            }
+            continue;
+        }
+        // 2) User's explicit per-game override always wins
+        const int idx = option_index(i, v.c_str());
         if (idx >= 0)
         {
             picker_core_set_option(i, idx);
@@ -1214,7 +1277,8 @@ void wiiu_picker_speed_options(const char *home, bool *gfx_core, bool *sound_cor
 // Windows CE games freeze the whole console (README), past anything the crash guard can catch, so the game list
 // warns before one starts. The disc's header (IP.BIN, at the start of the GDI's track at LBA 45000) says so: its
 // peripherals field (7 hex digits at 0x38) has bit 0 set. Only GDIs are checked; other images start as before.
-static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_vga, char *out_region, size_t rsz)
+static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_vga,
+                               char *out_region, size_t rsz, char *out_prod, size_t psz)
 {
     const size_t len = strlen(gdi_path);
     if (len < 4 || strcasecmp(gdi_path + len - 4, ".gdi"))
@@ -1256,7 +1320,7 @@ static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_
     FILE *t = fopen((dir + file).c_str(), "rb");
     if (!t)
         return false;
-    char hdr[0x40];
+    char hdr[0x50];
     const bool got = !fseek(t, offset + (sector_size == 2352 ? 16 : 0), SEEK_SET) && fread(hdr, 1, sizeof(hdr), t) == sizeof(hdr);
     fclose(t);
     if (!got || memcmp(hdr, "SEGA SEGAKATANA", 15))
@@ -1280,6 +1344,16 @@ static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_
             else if (c == 'E') reg += (reg.empty() ? "EUR" : "/EUR");
         }
         snprintf(out_region, rsz, "%s", reg.empty() ? "Unknown" : reg.c_str());
+    }
+    if (out_prod && psz > 0)
+    {
+        char pid[11];
+        memcpy(pid, hdr + 0x40, 10);
+        pid[10] = 0;
+        int end = 9;
+        while (end >= 0 && pid[end] == ' ')
+            pid[end--] = 0;
+        snprintf(out_prod, psz, "%s", pid);
     }
     return true;
 }
@@ -1320,10 +1394,64 @@ static bool wince_warning(std::vector<u32> &px)
     return false;
 }
 
-static bool reset_defaults_modal(std::vector<u32> &px)
+static void set_global_opt(int id, int val_idx)
 {
-    const char *const rows[] = { "Cancel", "Reset all options to defaults" };
-    const char *help = "Restores all global options to factory defaults. Your games, VMU saves, and Save States are NOT touched.";
+    picker_core_set_option(id, val_idx);
+    wiiu_settings_set(wiiu_config_path(), options[id].key, options[id].values[val_idx]);
+}
+
+static void apply_global_preset(int preset)
+{
+    if (preset == 1)   // Balanced (Default)
+    {
+        set_global_opt(0, 0);    // fastmem: on
+        set_global_opt(2, 0);    // render: 960x720
+        set_global_opt(6, 0);    // jit_fast: on
+        set_global_opt(10, 0);   // disc_speed: 4x drive
+        set_global_opt(12, 0);   // cable: VGA
+        set_global_opt(13, 0);   // frameskip: 0 (off)
+        set_global_opt(14, 0);   // render_delay: flycast (auto)
+    }
+    else if (preset == 2)   // Max FPS (Heavy 3D)
+    {
+        set_global_opt(0, 0);    // fastmem: on
+        set_global_opt(2, 1);    // render: 640x480
+        set_global_opt(6, 0);    // jit_fast: on
+        set_global_opt(10, 2);   // disc_speed: instant
+        set_global_opt(13, 3);   // frameskip: auto
+        set_global_opt(14, 0);   // render_delay: flycast (auto)
+    }
+    else if (preset == 3)   // Compatibility (Safe)
+    {
+        set_global_opt(0, 1);    // fastmem: off
+        set_global_opt(2, 1);    // render: 640x480
+        set_global_opt(6, 1);    // jit_fast: off
+        set_global_opt(10, 1);   // disc_speed: real drive
+        set_global_opt(13, 0);   // frameskip: 0 (off)
+        set_global_opt(14, 1);   // render_delay: on (hw-like)
+    }
+    else if (preset == 4)
+        picker_core_reset_options();
+}
+
+// returns 0 cancel, 1 Balanced, 2 Max FPS, 3 Compatibility, 4 Factory Reset
+static int profiles_and_reset_modal(std::vector<u32> &px)
+{
+    const char *const rows[] = {
+        "Preset: Balanced (Recommended)",
+        "Preset: Max FPS (Heavy 3D: 640x480 + Auto FSkip)",
+        "Preset: Compatibility / Safe (for crashes/homebrew)",
+        "Reset all options to factory defaults",
+        "Cancel"
+    };
+    const char *const helps[] = {
+        "960x720, Fast memory on, 4x drive, Frameskip off, VGA. Best all-around balance.",
+        "640x480 native resolution, Auto Frameskip, Instant disc loads. Big boost in DOA2 & Soulcalibur.",
+        "Turns off Fast memory and JIT speed hacks, enables hw-like IRQ timing. Use if a game glitches.",
+        "Restores every global option to factory defaults. Games, VMU saves, and Save States are untouched.",
+        "Go back to Global Options without changing anything."
+    };
+    const int n = 5;
     int sel = 0, drawn = -1;
     u32 held = ~0u;
     s_touch_was = true;
@@ -1335,22 +1463,22 @@ static bool reset_defaults_modal(std::vector<u32> &px)
         if (s_tap.tapped)
         {
             s_tap.tapped = false;
-            const int hit = wiiu_menu_hit_row(s_tap.x, s_tap.y, 2, sel);
+            const int hit = wiiu_menu_hit_row(s_tap.x, s_tap.y, n, sel);
             if (hit >= 0)
             {
-                if (hit == sel) return sel == 1;
+                if (hit == sel) return sel == 4 ? 0 : (sel + 1);
                 sel = hit;
             }
         }
-        if (pressed & (PICKER_BTN_UP | PICKER_BTN_DOWN))
-            sel ^= 1;
+        if (pressed & PICKER_BTN_UP)   sel = (sel + n - 1) % n;
+        if (pressed & PICKER_BTN_DOWN) sel = (sel + 1) % n;
         if (pressed & PICKER_BTN_BACK)
-            return false;
+            return 0;
         if (pressed & PICKER_BTN_ACCEPT)
-            return sel == 1;
+            return sel == 4 ? 0 : (sel + 1);
         if (sel != drawn)
         {
-            wiiu_menu_draw(px.data(), "Reset to factory defaults?", rows, 2, sel, help);
+            wiiu_menu_draw(px.data(), "Quick Profiles & Reset", rows, n, sel, helps[sel]);
             for (u32 i = 0; i < W * H; i++)
                 px[i] |= 0xFF;
             wiiu_gx2_show_ui(px.data(), W, H);
@@ -1358,7 +1486,7 @@ static bool reset_defaults_modal(std::vector<u32> &px)
         }
         wiiu_gx2_frame();
     }
-    return false;
+    return 0;
 }
 
 static void game_settings_modal(std::vector<u32> &px, const picker_entry *e)
@@ -1577,14 +1705,14 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             }
         }
 
-        // Y inside Options -> Reset all options to defaults
+        // Y inside Options -> Quick Profiles & Factory Reset
         if (picker_core_view()->options && (pressed & PICKER_BTN_HELP))
         {
-            if (reset_defaults_modal(px))
+            if (const int choice = profiles_and_reset_modal(px))
             {
                 draw_loading_popup(px.data());
                 wiiu_gx2_frame();
-                picker_core_reset_options();
+                apply_global_preset(choice);
             }
             prev_btns = ~0u;
             s_touch_was = true;
