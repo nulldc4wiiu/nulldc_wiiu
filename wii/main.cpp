@@ -1,4 +1,10 @@
 #include "types.h"
+// NDC_PRESETS_ONLY: defined by wiiu/wiiu_presets.cpp, which #includes this file
+// to compile ONLY the "GLOBAL EMULATOR PRESETS" block below (every g_*_preset
+// global and get_*() getter), so the Wii U build shares the exact same defaults
+// with no copy to drift. Never defined on the Wii build: the two guards (here,
+// and from "FILE BROWSER STATE" to the end of the file) change nothing there.
+#ifndef NDC_PRESETS_ONLY
 #include <unistd.h>
 #include "iso.h"
 #include <fat.h>
@@ -34,6 +40,7 @@ void SS_PollConnections(void);
 u32 SS_GetClassicButtonsHeld(void);
 int SS_ConnectedCount(void);
 int SS_IsEnabled(void);
+#endif // NDC_PRESETS_ONLY (platform includes)
 
 // *** GAME PRESETS ***
 #include "wii/game_presets.h"
@@ -184,13 +191,19 @@ int g_texture_cache_preset = 2;
 //     and the cache sentinel is written at the un-mipped address so mipmapped
 //     textures really do cache.
 //     See the CACHE_VERY_FAST_PLUS block in plugs/drkPvr/gxRend.cpp)
+// 7 = NORMAL+ (NORMAL's persistent cache, but a texture re-decodes when ANY
+//     VRAM page under it was written since its decode, not only its first
+//     word - fixes sprite atlases updated tile by tile, SF3 3rd Strike /
+//     Guilty Gear, without QUALITY's decode-everything-every-frame cost.
+//     See the CACHE_NORMAL_PLUS block in plugs/drkPvr/gxRend.cpp)
 
 // Menu cycle order for OPT_TEX_CACHE. Not 0..N-1: VERY FAST+ is preset value 6
 // (4/5 are the debug-only EXTRA modes, unreachable from the menu) but belongs
 // between VERY FAST and FAST in the UI, where it sits on the speed/safety
-// ladder. Saved configs keep working because the stored value is the preset
-// number, not an index into this table.
-static const int kTexCacheCycle[] = { 0, 6, 1, 2, 3 };
+// ladder; NORMAL+ (7) likewise sits between NORMAL and QUALITY. Saved configs
+// keep working because the stored value is the preset number, not an index
+// into this table.
+static const int kTexCacheCycle[] = { 0, 6, 1, 2, 7, 3 };
 #define TEX_CACHE_CYCLE_N ((int)(sizeof(kTexCacheCycle)/sizeof(kTexCacheCycle[0])))
 
 // Step the tex-cache preset by +1 / -1 along kTexCacheCycle. A value not in the
@@ -397,10 +410,11 @@ extern "C" {
 // a "Select" input), or hand the whole mapping to a user-edited file
 // (USER CFG, see user_controls.cfg / wii/user_controls.cpp). Consumed by
 // drkMapleDevices.cpp MapButtons() / UpdateInputState(). 0=off (legacy
-// per-button mapping), 1=CHUCHU, 2=DDR SELECT, 3=USER CFG (see
+// per-button mapping), 1=CHUCHU, 2=DDR SELECT, 3=USER CFG, 4=WIIMOTE ANALOG
+// (lone sideways Wiimote: D-Pad drives the analog stick; see
 // kSpecialLayoutNames below).
-enum { SPECIAL_LAYOUT_OFF = 0, SPECIAL_LAYOUT_CHUCHU = 1, SPECIAL_LAYOUT_DDR_SELECT = 2, SPECIAL_LAYOUT_USER_CFG = 3, SPECIAL_LAYOUT_COUNT };
-static const char *kSpecialLayoutNames[SPECIAL_LAYOUT_COUNT] = { "OFF", "CHUCHU ROCKET", "DDR SELECT", "USER CFG" };
+enum { SPECIAL_LAYOUT_OFF = 0, SPECIAL_LAYOUT_CHUCHU = 1, SPECIAL_LAYOUT_DDR_SELECT = 2, SPECIAL_LAYOUT_USER_CFG = 3, SPECIAL_LAYOUT_WIIMOTE_ANALOG = 4, SPECIAL_LAYOUT_COUNT };
+static const char *kSpecialLayoutNames[SPECIAL_LAYOUT_COUNT] = { "OFF", "CHUCHU ROCKET", "DDR SELECT", "USER CFG", "WIIMOTE ANALOG" };
 int g_special_layout_preset = SPECIAL_LAYOUT_OFF;
 
 extern "C" {
@@ -432,8 +446,11 @@ extern "C" {
 // distance and, at a game's real density, nearly every vertex fell into the
 // last entry. On = density / W. Only matters with FOG on (a per-game preset).
 // The PS3 ran this rule in Ecco the Dolphin ("everything looked right").
-// Wii-untested. 0=off (legacy W*density), 1=on (default).
-int g_fog_index_preset = 1;
+// Wii-untested. 0=off (legacy W*density, default), 1=on (density/W).
+// Default OFF since 2026-11-12: Walt Disney Magical Racing Tour needs fog=on +
+// fog_index=off (Dolphin: fog_index=on gave the 8-bit VRAM write flood/hang),
+// and the density/W rule is only backed by Flycast's GLES path, not proven.
+int g_fog_index_preset = 0;
 
 extern "C" {
   int get_fog_index_preset() { return g_fog_index_preset; }
@@ -490,6 +507,32 @@ extern "C" {
   int get_cdda_preset() { return g_cdda_preset; }
 }
 
+// CDDA_CLOCK - which clock CD audio (Red Book) music follows. Default REAL TIME.
+// 0=emulated (legacy: one sector per 588 emulated AICA samples, so below 100%
+//   speed the CD music slows down, crackles or detunes with the game).
+// 1=real time (CD audio gets its own ASND voice fed 75 sectors per REAL second,
+//   as the real drive streams it; the drive the game sees moves by what was
+//   actually played -- wii/wii_audio.cpp, plugs/nullAICA/sgc_if.cpp
+//   cdda_rt_pump, dc/gdrom/gdromv3.cpp gdrom_cdda_rt_*). Needs CDDA MUSIC on.
+int g_cdda_clock_preset = 1;
+
+extern "C" {
+  int get_cdda_clock_preset() { return g_cdda_clock_preset; }
+}
+
+// SOUND_CLOCK - which clock the ARM7 sound CPU and the AICA follow. PER GAME,
+// default EMULATED. From the Initial D 3 Wii port's SOUND CLOCK option.
+// 0=emulated (exact: sequenced music plays at the emulation's speed).
+// 1=real time (plugs/vbaARM/arm_aica.cpp armUpdateARM: the sound side is handed
+//   the cycles of the REAL clock, so sequenced music keeps its tempo when the
+//   game is slow; audio pacing is off, speed_limiter caps the speed). Breaks
+//   music the SH4 streams to the AICA (ADX/ADPCM rings) -- per game only.
+int g_sound_clock_preset = 0;
+
+extern "C" {
+  int get_sound_clock_preset() { return g_sound_clock_preset; }
+}
+
 int g_mute_pcm16_preset = 0; // 0=off (all AICA sample formats audible, legacy), 1=on (16-bit PCM channels (PCMS==0) are silenced at KEY_ON — workaround for ChuChu Rocket's echoey 16-bit SFX; also mutes any 16-bit music/voices, so game-specific)
 
 extern "C" {
@@ -503,6 +546,19 @@ extern "C" {
 // Wii-CONFIRMED (Castlevania, 2026-09-13): aica% 10.0->7.7, speed +2.6%, no
 // audible change. Default ON.
 int g_aica_fast_preset = 1;
+
+// AICA_REL_CULL - per-game SPEED TRADE (changes the sound slightly), default
+// off. A keyed-off voice still fading out in its Release envelope is ended as
+// soon as its loudest send is quieter than the chosen level, instead of being
+// mixed until the envelope reaches the bottom (plugs/nullAICA/sgc_if.cpp
+// ChannelStepFast; needs AICA FAST on). Found with the [VOX] census in Sega
+// Tetris (2026-11-09, real Wii): 25-58 voices in a full well, ~2/3 of them
+// fading out over 1.4-2.8 s, ~125 cycles each per sample, never silent before
+// the game reuses them -- AICA was 22% of the frame. The census put ~1/5 of the
+// voices below -60 dB and ~1/3 to 1/2 below -48 dB at the heaviest moments.
+// Read once per audio sample, so it can be changed live.
+// 0=off (exact, default), 1=-72 dB, 2=-60 dB (what cfg `on` means), 3=-48 dB.
+int g_aica_rel_cull_preset = 0;
 
 // ADPCM_LOOP - how a looped ADPCM sound starts its next lap.
 // plugs/nullAICA/sgc_if.cpp reset the ADPCM decoder (quant 127, previous
@@ -626,6 +682,36 @@ int g_aica_race_preset = 1;
 
 extern "C" {
   int get_aica_race_preset() { return g_aica_race_preset; }
+}
+
+// AICA_DMA_READ - the AICA G2 DMA in the sound RAM -> system RAM direction
+// (SB_ADDIR = 1). Legacy refused it ("AICA DMA: SB_ADDIR==1 (AICA->RAM) not
+// supported"): nothing copied, no end interrupt, so the game read back a stale
+// buffer. World Series Baseball 2K2 does this every few seconds on its menu,
+// but that was NOT its black menu (2026-11-11: fixed by MMIO64_FIX with this
+// OFF) -- kept on because the hardware does the copy. On = Flycast: swap source and
+// destination, otherwise the same transfer/completion as RAM -> AICA. Proof
+// line in /ndclog.txt: [AICADMA] (first 8 reads). dc/aica/aica_if.cpp.
+// 0=off (legacy refusal), 1=on (default).
+int g_aica_dma_read_preset = 1;
+
+extern "C" {
+  int get_aica_dma_read_preset() { return g_aica_dma_read_preset; }
+}
+
+// MMIO64_FIX - word order of a 64-bit pair access (fmov.d / SZ=1 fmov) that
+// lands on a HANDLER region: OC-RAM (0x7C000000, the on-chip scratchpad games
+// build vertices in), the 32-bit VRAM window, AICA RAM, area 0/7/P4 registers.
+// The handler split in dc/mem/_vmem.cpp was little-endian-only: on the Wii it
+// put FRn+1 at addr and FRn at addr+4, while RAM/VRAM/SQ get FRn at addr. A pair
+// read back as a pair cancels out; a pair over words accessed one at a time is
+// swapped. FIXED World Series Baseball 2K2's all-black menu (vertex words in the
+// wrong slots; Dolphin-confirmed 2026-11-11). [MMIO64] lines (scene_log) list the first pair
+// accesses per region. 0=off (legacy little-endian split), 1=on (default).
+int g_mmio64_fix_preset = 1;
+
+extern "C" {
+  int get_mmio64_fix_preset() { return g_mmio64_fix_preset; }
 }
 
 // AICA_CA_CLAMP - a game workaround, so OFF by default: the CA (play position)
@@ -787,6 +873,58 @@ int g_tex_wrap_guard_preset = 0;
 // polygon that decoded it). 1 = on: every bind applies its own polygon's TSP
 // wrap mode. See SetTextureParams() in gxRend.cpp.
 int g_tex_clamp_fix_preset = 0;
+// 0 = off (legacy: CI4/CI8 palettes staged in a 16-slot ring the GPU reads
+// later - overwritten under it once the CPU runs far enough ahead, so
+// characters flicker through other draws' colours, SF3 3rd Strike at full
+// speed). 1 = on (default): a per-render copy of the palette RAM that never
+// changes while the GPU can still read it. See tlut_mirror_get() in gxRend.cpp.
+int g_tlut_fix_preset = 1;
+// 0 = off (legacy: the texture cache reads TCW bits 25/26 as StrideSel+ScanOrder
+// on palette textures too, where they are PalSelect bits 4/5 - every 4BPP texture
+// on palette bank 48-63 (8BPP: bank 3) counts as a redrawn stride surface and is
+// re-decoded on every bind: Super Puzzle Fighter II X's background, 104 decodes
+// per render, 7 FPS under ci4_fast/4bpp_optimized). 1 = on (default): palette
+// textures are never stride surfaces. See PAL_STRIDE_FIX() in gxRend.cpp.
+int g_pal_stride_fix_preset = 1;
+// 0 = off (legacy: every textured strip is texture x vertex colour, Decal
+// included). 1 = on (default): TSP.ShadInstr 0 (Decal) draws the texture as-is,
+// ignoring the vertex colour, like the PVR and Flycast. Soldier of Fortune sends
+// colour 0 on its Decal world + lightmap strips: the whole level went black.
+// See DECAL_FIX() in gxRend.cpp.
+int g_decal_fix_preset = 1;
+// 0 = off (legacy: the TA vertex/strip/param arenas have no bounds, and a
+// render that lands while the TA is mid-strip leaves that strip to end against
+// the previous frame's lists[0] count -- a huge count, GX_Begin's u16 count
+// truncates it, FIFO error; GitHub issue #16). 1 = on (default): hard stops on
+// all three arenas, the open strip is carried across the render, bad counts
+// are dropped. See TA_ARENA_FIX() in gxRend.cpp.
+int g_ta_arena_fix_preset = 1;
+// 0 = off (legacy: a STARTRENDER renders everything the TA has accumulated,
+// even when the game already started building the NEXT list -- that render
+// shows the next frame's head on top, the following one misses it: geometry
+// flickering away and back, issue #16 / Magforce Racing). 1 = on (default): a
+// render whose PARAM_BASE names another context than the list being built
+// (TA_ISP_BASE at the last TA_LIST_INIT) draws only the data before that list
+// init. See TA_CTX_FIX() in gxRend.cpp.
+int g_ta_ctx_fix_preset = 1;
+// 0 = off (legacy: at every vblank the VRAM framebuffer at FB_R_SOF1 is blitted
+// to screen whenever its first pixel lost the "already presented" magic word --
+// even right after a 3D frame went out, so a game whose 3D frame is stamped
+// somewhere else (split_screen compose stamps the FIRST pass's address) gets the
+// 3D frame and a stale VRAM image alternating every vblank: Toy Racer flicker).
+// 1 = on (default): a vblank that follows a presented 3D frame never blits the
+// VRAM framebuffer, it only re-arms the marker -- Flycast's render_called rule.
+// See VBL_FB_FIX() in gxRend.cpp.
+int g_vbl_fb_fix_preset = 1;
+// 0 = off (legacy: every 3D render is flipped to the screen as soon as it is
+// done). 1 = on (default): a finished 3D frame waits in the back buffer and the
+// vblank flips it, so when a game renders twice per vblank only the last render
+// is shown -- like the PVR, which only scans out the framebuffer. Toy Racer
+// renders a near-empty 20-strip pass then the scene each frame; with async
+// render the near-empty one (black) was the frame on screen almost all the time.
+// See VBL_FLIP_FIX() in gxRend.cpp. Menu row on page 5 (CORE), under ASYNC
+// RENDER (page 9 FIXES is full).
+int g_vbl_flip_fix_preset = 1;
 
 // STRIP_DEDUP: skip the texture bind a strip repeats from the strip before it.
 // Built for ChuChu Rocket's mouse mania -- hundreds of copies of one mouse
@@ -806,6 +944,13 @@ extern "C" {
   int get_tex_wrap_guard_preset() { return g_tex_wrap_guard_preset; }
   int get_strip_dedup_preset() { return g_strip_dedup_preset; }
   int get_tex_clamp_fix_preset() { return g_tex_clamp_fix_preset; }
+  int get_tlut_fix_preset() { return g_tlut_fix_preset; }
+  int get_pal_stride_fix_preset() { return g_pal_stride_fix_preset; }
+  int get_decal_fix_preset() { return g_decal_fix_preset; }
+  int get_ta_arena_fix_preset() { return g_ta_arena_fix_preset; }
+  int get_ta_ctx_fix_preset() { return g_ta_ctx_fix_preset; }
+  int get_vbl_fb_fix_preset() { return g_vbl_fb_fix_preset; }
+  int get_vbl_flip_fix_preset() { return g_vbl_flip_fix_preset; }
 }
 
 // FASTMEM — PPC-MMU fastmem for the SH4 dynarec (wii/wii_fastmem.cpp +
@@ -1231,6 +1376,20 @@ extern "C" {
   int get_disc_census_preset() { return g_disc_census_preset; }
 }
 
+// SCENE_LOG - the [SCN]/[SIG] render-pass logger: a heartbeat every 120 passes
+// (is StartRender running, are strips/verts arriving, which FB/RTT registers)
+// plus a 4-pass burst every 400 passes with one line per strip (texture addr,
+// format, blend, vertex colour, screen bbox, depth) and a grouped render-state
+// histogram. Answers "menu is all black: is nothing submitted, or is it
+// submitted and invisible (alpha 0 / colour 0 / off-screen / buried)?".
+// Lives in plugs/drkPvr/gxRend.cpp. 0=off (default), 1=on. Pair it with
+// DEBUG MESSAGE + DEBUG FB2D LOG for the render-path lines.
+int g_scene_log_preset = 0;
+
+extern "C" {
+  int get_scene_log_preset() { return g_scene_log_preset; }
+}
+
 // GDROM_DELAY - how fast the emulated GD-ROM DMA may move data, in KB/s.
 // 0 = off (legacy: the whole request moves in one synchronous burst and the
 // completion lands instantly, roughly 500x a real drive). 1800 is about a
@@ -1491,7 +1650,7 @@ extern "C" {
 // boot, as Flycast does. Also fixes GetRTC_now()'s daylight-saving correction
 // (+24 h -> +1 h; normally inert on the Wii, which has no time-zone data).
 // 0=off (legacy saved value), 1=on (default).
-int g_rtc_host_preset = 1;
+int g_rtc_host_preset = 0; // 0 for now, ask for clock change at every boot, I think 1 doesn't work for now
 
 extern "C" {
   int get_rtc_host_preset() { return g_rtc_host_preset; }
@@ -1514,10 +1673,30 @@ extern "C" {
 // PSO v2. Untested on hardware: Spider-Man can point hook 7 at a task switch.
 // Logs "[IDLE] Kamui vsync wait form N at ADDR" (first 16 matches). Read when
 // a block is COMPILED. Wii-untested. 0=off (legacy), 1=on (default).
-int g_idle_kamui_preset = 1;
+int g_idle_kamui_preset = 0;
 
 extern "C" {
   int get_idle_kamui_preset() { return g_idle_kamui_preset; }
+}
+
+// IDLE_HOOK - the Sega-library "do { (*hook)(arg); timeout check; } while
+// (busy);" wait loop ends its timeslice after one turn (dc/sh4/rec_v2/
+// decoder.cpp idle_hook_rule + wii_driver.cpp ngen_Begin, same mechanism as
+// IDLE_KAMUI). Found with jit_hotblocks in Sega Tetris (2026-11-09): the loop
+// (game 8C15BBD8, menu 8C0BA506, hook = an empty "rts; nop") was 44% of all
+// SH4 block entries at the start of a game and still ~11.4K turns per frame
+// with a full well at 48% speed -- turns per frame FALL as the game gets busier,
+// so it is waiting, not working. ChuChu Rocket's 8C10BCF8 loop has the same
+// 4/2/10/4-op shape. Matched at compile time by opcode classes and register
+// links over the whole 18-word loop (literal offsets free); emulated time per
+// slice is unchanged, the wait just costs fewer host turns. Expected: a few %
+// in a full Tetris well, more headroom in light scenes. Logs "[IDLE] hook wait
+// loop at ADDR" (first 16 matches). Read when a block is COMPILED.
+// Wii-untested. 0=off (legacy), 1=on (default).
+int g_idle_hook_preset = 1;
+
+extern "C" {
+  int get_idle_hook_preset() { return g_idle_hook_preset; }
 }
 
 // IDLE_SHINOBI - the Shinobi library's idle task walk leaves a 15-slice debt
@@ -1614,6 +1793,22 @@ extern "C" {
   int get_inf_vtx_preset() { return g_inf_vtx_preset; }
 }
 
+// FAR_CLAMP - how far a vertex may sit before its depth stops changing
+// (plugs/drkPvr/gxRend.cpp vert_base / g_vert_z_clamp). The PVR hands the TA 1/W;
+// vert_base floors it at 0.0001, so every vertex farther than W = 10000 lands on
+// the SAME depth (x/y stay right, only Z saturates). Maximum Speed's [DEPTH]
+// census: 56-70% of the frame's vertices and strips sat on that floor, so the far
+// scenery has no depth ordering left and is decided by submission order alone.
+// With this on the floor is 0.00001 (W up to 100000, the same far plane
+// FIXED_DEPTH=wide uses, still inside DoRender's 128K sanity cap). Costs nothing
+// per vertex. Ignored under LEGACY_DEPTH (1bb8c27 clamps at 0.001).
+// Wii-untested. 0=off (legacy, W<=10000), 1=on (default).
+int g_far_clamp_preset = 1;
+
+extern "C" {
+  int get_far_clamp_preset() { return g_far_clamp_preset; }
+}
+
 extern "C" {
   int get_disc_bulk_preset() { return g_disc_bulk_preset; }
 }
@@ -1696,7 +1891,7 @@ extern "C" {
   int get_bg_poly_preset() { return g_bg_poly_preset; }
 }
 
-int g_audio_buffers_preset = -1; // -1=off (leave settings.emulator.AudioBuffers at its cfg/UI value), 0..8=force the audio ring depth (see nullDC.cpp LoadSettings(): 0=free-run/drop on overrun, 1..8=block once N blocks are queued)
+int g_audio_buffers_preset = 0; // default 0 = free run (never paces emulation, drops on overrun). -1=off (leave settings.emulator.AudioBuffers at its cfg/UI value), 0..8=force the audio ring depth (see nullDC.cpp LoadSettings(): 0=free-run/drop on overrun, 1..8=block once N blocks are queued)
 
 extern "C" {
   int get_audio_buffers_preset() { return g_audio_buffers_preset; }
@@ -1888,6 +2083,10 @@ int g_wince_preset = 0;
 // the pass WOULD have taken and says so. Self-quieting (see FB2D_LOG_BURST).
 int g_debug_fb2d = 0;
 extern "C" { int get_debug_fb2d()    { return g_debug_fb2d;    } }
+
+// End of the shared preset block: everything below is Wii-only (menu, file
+// browser, boot flow, platform callbacks). See NDC_PRESETS_ONLY at the top.
+#ifndef NDC_PRESETS_ONLY
 
 // ============================================================================
 // FILE BROWSER STATE
@@ -2099,6 +2298,95 @@ static bool parseLaunchPath()
   return true;
 }
 
+// ---- Command-line arguments, for launcher front-ends such as RiftWii:
+//        boot.dol -game sd:/roms/dreamcast/PowerStone.cdi -preset powerstone
+// -game   disc image to boot straight away (browser and both menus skipped)
+// -preset game_presets.cfg section to apply instead of the one the filename
+//         would pick; "auto" or absent keeps the filename match
+// Copied out of the loader's argv block as soon as the storage comes up: that
+// block sits in main memory the rest of boot is free to reuse.
+static char g_arg_game[512]  = "";
+static char g_arg_preset[64] = "";
+
+// "-name" or "--name", case-insensitive; name must be lowercase letters.
+static bool isArgOption(const char* a, const char* name)
+{
+  if (*a++ != '-') return false;
+  if (*a == '-') a++;
+  for (; *name; a++, name++)
+    if (((unsigned char)*a | 0x20) != (unsigned char)*name) return false;
+  return *a == '\0';
+}
+
+// Copies argv[i..] up to the next option into dst and returns the index it
+// stopped at. Several entries are rejoined with single spaces: a launcher that
+// splits its args template on whitespace turns "Power Stone.cdi" into two
+// entries, and this glues them back (harmless when the path arrived whole).
+// A value too long for dst is dropped entirely rather than truncated.
+static int collectArgValue(char* dst, size_t dstSize, int i, int argc, char** argv)
+{
+  bool   ok  = true;
+  size_t len = 0;
+  dst[0] = '\0';
+
+  for (; i < argc && argv[i]; i++)
+  {
+    if (isArgOption(argv[i], "game") || isArgOption(argv[i], "preset"))
+      break;
+    if (!ok)
+      continue;
+
+    size_t room = dstSize - len;
+    int    n    = snprintf(dst + len, room, "%s%s", len ? " " : "", argv[i]);
+    if (n < 0 || (size_t)n >= room)
+    {
+      ok     = false;
+      dst[0] = '\0';
+      continue;
+    }
+    len += (size_t)n;
+  }
+  return i;
+}
+
+// Launchers that build a command line string sometimes keep the quotes.
+static void stripArgQuotes(char* s)
+{
+  size_t n = strlen(s);
+  if (n >= 2 && s[0] == '"' && s[n - 1] == '"')
+  {
+    memmove(s, s + 1, n - 2);
+    s[n - 2] = '\0';
+  }
+}
+
+static void parseLaunchArgs()
+{
+  g_arg_game[0]   = '\0';
+  g_arg_preset[0] = '\0';
+
+  if (!__system_argv || __system_argv->argvMagic != ARGV_MAGIC)
+    return;
+  if (__system_argv->argc < 2 || !__system_argv->argv)
+    return;
+
+  char** av   = __system_argv->argv;
+  int    argc = __system_argv->argc;
+
+  for (int i = 1; i < argc && av[i]; )
+  {
+    if (isArgOption(av[i], "game"))
+      i = collectArgValue(g_arg_game, sizeof(g_arg_game), i + 1, argc, av);
+    else if (isArgOption(av[i], "preset"))
+      i = collectArgValue(g_arg_preset, sizeof(g_arg_preset), i + 1, argc, av);
+    else
+      i++;   // not ours: ignore
+  }
+
+  stripArgQuotes(g_arg_game);
+  stripArgQuotes(g_arg_preset);
+}
+
 // Picks the first candidate folder that actually exists, so the games folder
 // can be named either way round on either device. When none exist we keep
 // candidates[0] (the historical default) and the browser just shows
@@ -2195,6 +2483,7 @@ static void initStorage()
   fatInitDefault();
 
   parseLaunchPath();
+  parseLaunchArgs();
   const bool launchedFromUSB = (strncmp(g_launch_device, "usb", 3) == 0);
 
   // Talk to the volume we were actually launched from ("usb1" on a
@@ -2260,6 +2549,10 @@ static void initStorage()
                sdOK ? "mounted" : "not found",
                g_usb_mounted ? "mounted" : "not found", g_usb_root,
                g_app_dir[0] ? g_app_dir : "unknown (no argv from loader)");
+  if (g_arg_game[0] || g_arg_preset[0])
+    wii_boot_log("[boot] launch args: -game '%s' -preset '%s'\n",
+                 g_arg_game[0] ? g_arg_game : "(none)",
+                 g_arg_preset[0] ? g_arg_preset : "(none)");
 
   // Why this line exists: libfat's sector cache is
   // g_dvmDefaultCachePages(4) x g_dvmDefaultSectorsPerPage(64) x bytesPerSector,
@@ -2377,6 +2670,35 @@ static void loadUserControls()
   }
 
   printf("[user_controls] No file found in any known folder\n");
+}
+
+// Checks that the -game path names a file we can reach. A DOL started from SD
+// never mounted the USB drive, so a usb:/ path brings it up first. On failure
+// the reason goes to the screen and the log, and the caller drops back to the
+// normal file browser instead of leaving the user on a dead screen.
+static bool resolveArgGame()
+{
+  const char* why = NULL;
+
+  if (!strchr(g_arg_game, ':'))
+    why = "needs a full path with its device, like sd:/roms/dreamcast/game.cdi";
+  else if (strncmp(g_arg_game, "usb", 3) == 0 && !g_usb_mounted && !mountUSB(10000))
+    why = "USB drive could not be mounted";
+  else
+  {
+    struct stat st;
+    if (stat(g_arg_game, &st) != 0)
+      why = "file not found";
+    else if (S_ISDIR(st.st_mode))
+      why = "is a folder, not a disc image";
+  }
+
+  if (!why)
+    return true;
+
+  wii_boot_log("[boot] -game '%s': %s - opening the file browser\n", g_arg_game, why);
+  usleep(3000000);   // long enough to read before the browser clears the screen
+  return false;
 }
 
 // ============================================================================
@@ -2937,14 +3259,29 @@ void checkBiosFiles()
 #define OPT_IDLE_X3     140  // Page 5 (CORE), under IDLE SHINOBI
 #define OPT_FLASH_CHIP  141  // Page 6 (EXPERIMENTAL), under EXIT FIX
 #define OPT_FLASH_SAVE  142  // Page 6 (EXPERIMENTAL), under FLASH CHIP
-#define OPT_AICA_SA_FIX 143 // Page 4 (AUDIO), under AICA CA CLAMP
-#define OPT_AICA_LPF 144 // Page 4 (AUDIO), under AICA SA FIX
+#define OPT_TLUT_FIX    143  // Page 6 (EXPERIMENTAL), under TEX WRAP GUARD
+#define OPT_FAR_CLAMP   144  // Page 3 (DEPTH & WIDTH), under FIXED DEPTH
+#define OPT_DECAL_FIX   145  // Page 6 (EXPERIMENTAL), under TLUT FIX (page 2 is full)
+#define OPT_IDLE_HOOK   146  // Page 5 (CORE), under IDLE KAMUI
+#define OPT_AICA_REL_CULL 147 // Page 4 (AUDIO), under AICA FAST
+#define OPT_TA_ARENA_FIX 148 // Page 9 (FIXES), under DECAL FIX
+#define OPT_TA_CTX_FIX  149  // Page 9 (FIXES), under TA ARENA FIX
+#define OPT_SOUND_CLOCK 150  // Page 4 (AUDIO), under AUDIO DRC
+#define OPT_CDDA_CLOCK  151  // Page 4 (AUDIO), under CDDA MUSIC
+#define OPT_VBL_FB_FIX  152  // Page 9 (FIXES), under TA CTX FIX
+#define OPT_VBL_FLIP_FIX 153 // Page 5 (CORE), under ASYNC RENDER (page 9 is full)
+#define OPT_SCENE_LOG   154  // Page 8 (LOGS), under DISC CENSUS
+#define OPT_AICA_DMA_READ 155 // Page 4 (AUDIO), under AICA RACE FIX (page 9 is full)
+#define OPT_MMIO64_FIX  156  // Page 5 (CORE), under IDLE X3 BACK (page 9 is full)
+#define OPT_PAL_STRIDE_FIX 157 // Page 6 (EXPERIMENTAL), under TEX WRAP GUARD (page 9 is full)
+#define OPT_AICA_SA_FIX 158 // Page 4 (AUDIO), under AICA CA CLAMP
+#define OPT_AICA_LPF 159 // Page 4 (AUDIO), under AICA SA FIX
 #define OPT_EXIT_FIX    90   // shown on Page 6 (EXPERIMENTAL), first row
 #define OPT_ROW_COUNT   66
 
-// Options are split across eight themed pages so no single page scrolls off
+// Options are split across nine themed pages so no single page scrolls off
 // screen and related settings are grouped together.
-#define OPT_PAGE_COUNT 8
+#define OPT_PAGE_COUNT 9
 
 // Explicit, ordered list of selectable rows for each page — in the SAME
 // order they are printf'd below. Cursor navigation (UP/DOWN) walks these
@@ -2969,7 +3306,6 @@ static const int OPT_PAGE0_ROWS[] = {
   OPT_ANISO,
   OPT_TEX_CACHE,
   OPT_VQ_CMPR,
-  OPT_TEX_CLAMP_FIX,
   OPT_FRAMESKIP,
   OPT_FRAMEBUFFER_2D,
   OPT_ADV_ALPHA,
@@ -2986,7 +3322,6 @@ static const int OPT_PAGE1_ROWS[] = {
   OPT_LAUNCH,
   OPT_FMV_FORMAT,
   OPT_YUV_STRIDE,
-  OPT_YUV_TWIDDLE_FIX,
   OPT_VERTEX_COLOR,
   OPT_SPRITE_COLOR,
   OPT_VTX_ALPHA,
@@ -3012,6 +3347,7 @@ static const int OPT_PAGE2_ROWS[] = {
   OPT_LEGACY_DEPTH,
   OPT_DEPTH_CLIP,
   OPT_FIXED_DEPTH,
+  OPT_FAR_CLAMP,
   OPT_HUD_PASS,
   OPT_SUBPASS_ZCLEAR,
   OPT_PPZ_WRITE,
@@ -3033,18 +3369,19 @@ static const int OPT_PAGE3_ROWS[] = {
   OPT_AUDIO_BUFFERS,
   OPT_AUDIO_BLOCK,
   OPT_AUDIO_DRC,
+  OPT_SOUND_CLOCK,
   OPT_CDDA,
-  OPT_CDDA_PAUSE_FIX,
-  OPT_CDDA_STATE_FIX,
+  OPT_CDDA_CLOCK,
   OPT_MUTE_PCM16,
   OPT_AICA_FAST,
+  OPT_AICA_REL_CULL,
   OPT_ADPCM_LOOP,
   OPT_ARM7_SPEED,
   OPT_ARM7_JIT,
   OPT_ARM7_BATCH,
   OPT_ARM7_STR_ALIGN,
-  OPT_ARM7_RESET_FIX,
   OPT_AICA_RACE,
+  OPT_AICA_DMA_READ,
   OPT_AICA_CA_CLAMP,
   OPT_AICA_SA_FIX,
   OPT_AICA_LPF
@@ -3056,23 +3393,20 @@ static const int OPT_PAGE4_ROWS[] = {
   OPT_ACCURACY_INT,
   OPT_ACCURACY_FPU,
   OPT_ASYNC_RENDER,
+  OPT_VBL_FLIP_FIX,
   OPT_RENDER_DELAY,
   OPT_TMEM_CACHE,
   OPT_SH4_CLOCK,
   OPT_DISC_BULK,
   OPT_GDROM_DELAY,
-  OPT_CDI_HDR_FIX,
   OPT_FLASH_BROADCAST,
-  OPT_INTERP_FIX,
-  OPT_GDROM_STAT_FIX,
-  OPT_GDROM_HANG_FIX,
-  OPT_TOC_FIX,
-  OPT_SPG_FIX,
   OPT_GDROM_SPINUP,
   OPT_RTC_HOST,
   OPT_IDLE_KAMUI,
+  OPT_IDLE_HOOK,
   OPT_IDLE_SHINOBI,
-  OPT_IDLE_X3
+  OPT_IDLE_X3,
+  OPT_MMIO64_FIX
 };
 
 // Page 5 - EXPERIMENTAL STUFF & DEBUG
@@ -3080,8 +3414,7 @@ static const int OPT_PAGE5_ROWS[] = {
   OPT_LAUNCH,
   OPT_MIPMAP,
   OPT_TEX_WRAP_GUARD,
-  OPT_DMA_FIX,
-  OPT_MMUCR_FIX,
+  OPT_PAL_STRIDE_FIX,
   OPT_SCHED,
   OPT_EXIT_FIX,
   OPT_FLASH_CHIP,
@@ -3115,8 +3448,7 @@ static const int OPT_PAGE6_ROWS[] = {
   OPT_JIT_CR0,
   OPT_BLOCKCOPY,
   OPT_JIT_FSQRT,
-  OPT_JIT_FIPR,
-  OPT_DIV32_FIX
+  OPT_JIT_FIPR
 };
 
 // Page 7 - LOGS (everything that writes to /ndclog.txt, incl. the JIT census tools)
@@ -3133,7 +3465,32 @@ static const int OPT_PAGE7_ROWS[] = {
   OPT_STRIP_DEDUP,
   OPT_AUDIO_STATS,
   OPT_FRAME_PROF,
-  OPT_DISC_CENSUS
+  OPT_DISC_CENSUS,
+  OPT_SCENE_LOG
+};
+
+// Page 8 - FIXES (the *_FIX presets; SEAM/JOJO/EXIT FIX stay on pages 1/1/5)
+static const int OPT_PAGE8_ROWS[] = {
+  OPT_LAUNCH,
+  OPT_TEX_CLAMP_FIX,
+  OPT_YUV_TWIDDLE_FIX,
+  OPT_TLUT_FIX,
+  OPT_DECAL_FIX,
+  OPT_TA_ARENA_FIX,
+  OPT_TA_CTX_FIX,
+  OPT_VBL_FB_FIX,
+  OPT_CDDA_PAUSE_FIX,
+  OPT_CDDA_STATE_FIX,
+  OPT_ARM7_RESET_FIX,
+  OPT_CDI_HDR_FIX,
+  OPT_INTERP_FIX,
+  OPT_GDROM_STAT_FIX,
+  OPT_GDROM_HANG_FIX,
+  OPT_TOC_FIX,
+  OPT_SPG_FIX,
+  OPT_DMA_FIX,
+  OPT_MMUCR_FIX,
+  OPT_DIV32_FIX
 };
 
 static const int *opt_page_rows(int page, int *count)
@@ -3147,6 +3504,7 @@ static const int *opt_page_rows(int page, int *count)
     case 5: *count = sizeof(OPT_PAGE5_ROWS) / sizeof(int); return OPT_PAGE5_ROWS;
     case 6: *count = sizeof(OPT_PAGE6_ROWS) / sizeof(int); return OPT_PAGE6_ROWS;
     case 7: *count = sizeof(OPT_PAGE7_ROWS) / sizeof(int); return OPT_PAGE7_ROWS;
+    case 8: *count = sizeof(OPT_PAGE8_ROWS) / sizeof(int); return OPT_PAGE8_ROWS;
     default: *count = 1; return OPT_PAGE0_ROWS; // OPT_LAUNCH only, defensive fallback
   }
 }
@@ -3174,7 +3532,15 @@ static int opt_step_row(int selectedRow, int page, int dir)
 #define MENU_BTN_B(s)  CONSOLE_RED    s CONSOLE_RESET
 #define MENU_BTN(s)    CONSOLE_YELLOW s CONSOLE_RESET
 #define MENU_TITLE(s)  CONSOLE_CYAN   s CONSOLE_RESET
-#define MENU_CURSOR    CONSOLE_YELLOW ">" CONSOLE_RESET
+// Selected options row: the whole line is ochre (libogc NON-bright yellow,
+// 33m; CONSOLE_YELLOW is the bright 33;1m). The cursor opens the colour and
+// does NOT close it - the next row's MENU_NOCURSOR (or MENU_PLAIN on a
+// display-only text line) resets it, so the colour runs to the end of the
+// row however many printf()s that row is made of. Escapes take no columns.
+#define MENU_OCHRE     CONSOLE_ESC(33m)
+#define MENU_CURSOR    MENU_OCHRE ">"
+#define MENU_NOCURSOR  CONSOLE_RESET " "
+#define MENU_PLAIN     CONSOLE_RESET
 
 // Short titles shown in the page banner ("-- TITLE (PAGE n/6) --").
 static const char *opt_page_title(int page)
@@ -3188,6 +3554,7 @@ static const char *opt_page_title(int page)
     case 5: return "EXPERIMENTAL STUFF & DEBUG";
     case 6: return "JIT/DYNAREC";
     case 7: return "LOGS";
+    case 8: return "FIXES";
     default: return "";
   }
 }
@@ -3202,13 +3569,19 @@ static void printOptionsFooter(void)
   int cols, rows;
   CON_GetMetrics(&cols, &rows);
   printf("\033[%d;1H" MENU_BTN("1-Y") ": Previous | " MENU_BTN("2+X")
-         ": Next | alpha 0.800", rows);
+         ": Next | alpha 0.805", rows);
 }
+
+// Options page to open on the next displayOptionsMenu() call. main() resets it
+// to 0 when a new game is picked; it is kept as-is when B on the controls menu
+// comes back here, so the user lands on the page they left.
+static int g_options_resume_page = 0;
 
 bool displayOptionsMenu()
 {
   int selectedRow = OPT_LAUNCH;
-  int optionsPage = 0;
+  int optionsPage = g_options_resume_page;
+  if (optionsPage < 0 || optionsPage >= OPT_PAGE_COUNT) optionsPage = 0;
 
   // Debounce: the A press used to select the file in the browser can
   // otherwise bleed through as a fresh "A down" event on the very first
@@ -3233,22 +3606,22 @@ bool displayOptionsMenu()
 
     // --- Row 0: Launch ---
     printf("%s LAUNCH GAME\n",
-           (selectedRow == OPT_LAUNCH) ? MENU_CURSOR : " ");
+           (selectedRow == OPT_LAUNCH) ? MENU_CURSOR : MENU_NOCURSOR);
 
     // --- Row 1: Game name (display only) ---
     {
       const char *gameName = strrchr(selectedFilePath, '/');
       gameName = (gameName != NULL) ? gameName + 1 : selectedFilePath;
-      printf("    %.60s\n", gameName);
+      printf(MENU_PLAIN "    %.60s\n", gameName);
     }
 
     // --- Row 2: Preset banner (display only) ---
     if (g_matched_preset_name[0] != '\0')
-      printf("    * Preset %c%s%c applied\n",
+      printf(MENU_PLAIN "    * Preset %c%s%c applied\n",
              g_matched_preset_is_wiiu ? '<' : '[', g_matched_preset_name,
              g_matched_preset_is_wiiu ? '>' : ']');
     else
-      printf("    (no game preset matched)\n");
+      printf(MENU_PLAIN "    (no game preset matched)\n");
 
     printf("\n");
 
@@ -3256,7 +3629,7 @@ bool displayOptionsMenu()
 
     if (optionsPage == 0) {
     // --- Row: Ratio ---
-    printf("%s RATIO          : ", (selectedRow == OPT_RATIO) ? MENU_CURSOR : " ");
+    printf("%s RATIO          : ", (selectedRow == OPT_RATIO) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_ratio_preset) {
       case 0: printf("[< ORIGINAL          >]"); break;
       case 1: printf("[< FULLSCREEN        >]"); break;
@@ -3265,7 +3638,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Speed Limiter ---
-    printf("%s SPEED LIMITER  : ", (selectedRow == OPT_SPEED_LIMIT) ? MENU_CURSOR : " ");
+    printf("%s SPEED LIMITER  : ", (selectedRow == OPT_SPEED_LIMIT) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_speed_limiter_preset) {
       case 0: printf("[< OFF (UNCAPPED)    >]"); break;
       case 1: printf("[< ON (CAP 100%%)     >]"); break;
@@ -3274,7 +3647,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: CABLE - what cable the guest thinks is attached ---
-    printf("%s CABLE TYPE     : ", (selectedRow == OPT_CABLE) ? MENU_CURSOR : " ");
+    printf("%s CABLE TYPE     : ", (selectedRow == OPT_CABLE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_cable_preset) {
       case 0: printf("[< COMPOSITE (FLASH) >]"); break;
       case 1: printf("[< RGB SCART (FLASH) >]"); break;
@@ -3284,7 +3657,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Gameplay FPS overlay ---
-    printf("%s SHOW FPS       : ", (selectedRow == OPT_SHOW_FPS) ? MENU_CURSOR : " ");
+    printf("%s SHOW FPS       : ", (selectedRow == OPT_SHOW_FPS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_show_fps_overlay) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON                >]"); break;
@@ -3293,7 +3666,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Graphics ---
-    printf("%s GRAPHICS       : ", (selectedRow == OPT_GRAPHICS) ? MENU_CURSOR : " ");
+    printf("%s GRAPHICS       : ", (selectedRow == OPT_GRAPHICS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_graphism_preset) {
       case 0: printf("[< LOW (GX_NEAR)     >]"); break;
       case 1: printf("[< NORMAL (GX_LINEAR)>]"); break;
@@ -3302,7 +3675,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: GX texture-LOD extras (biasclamp + edgelod) ---
-    printf("%s GX             : ", (selectedRow == OPT_GX) ? MENU_CURSOR : " ");
+    printf("%s GX             : ", (selectedRow == OPT_GX) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_gx_preset) {
       case 0: printf("[< GX_DISABLE        >]"); break;
       case 1: printf("[< GX_ENABLE         >]"); break;
@@ -3311,7 +3684,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Texture LOD bias ---
-    printf("%s LOD BIAS       : ", (selectedRow == OPT_LOD_BIAS) ? MENU_CURSOR : " ");
+    printf("%s LOD BIAS       : ", (selectedRow == OPT_LOD_BIAS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_lod_bias_preset) {
       case 0: printf("[< -1.00             >]"); break;
       case 1: printf("[< -0.75             >]"); break;
@@ -3323,7 +3696,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Anisotropic filtering ---
-    printf("%s ANISOTROPIC    : ", (selectedRow == OPT_ANISO) ? MENU_CURSOR : " ");
+    printf("%s ANISOTROPIC    : ", (selectedRow == OPT_ANISO) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_aniso_preset) {
       case 0: printf("[< 0X (OFF)          >]"); break;
       case 1: printf("[< 2X                >]"); break;
@@ -3333,19 +3706,20 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Texture Cache ---
-    printf("%s TEXTURE CACHE  : ", (selectedRow == OPT_TEX_CACHE) ? MENU_CURSOR : " ");
+    printf("%s TEXTURE CACHE  : ", (selectedRow == OPT_TEX_CACHE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_texture_cache_preset) {
       case 0: printf("[< VERY FAST         >]"); break;
       case 6: printf("[< VERY FAST+        >]"); break;
       case 1: printf("[< FAST              >]"); break;
       case 2: printf("[< NORMAL (DEFAULT)  >]"); break;
+      case 7: printf("[< NORMAL+           >]"); break;
       case 3: printf("[< QUALITY (SLOW)    >]"); break;
     }
     printf(" Can have huge FPS impact");
     printf("\n");
 
     // --- Row: VQ as CMPR ---
-    printf("%s VQ AS CMPR     : ", (selectedRow == OPT_VQ_CMPR) ? MENU_CURSOR : " ");
+    printf("%s VQ AS CMPR     : ", (selectedRow == OPT_VQ_CMPR) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_vq_cmpr_preset) {
       case 0: printf("[< OFF (DEFAULT)     >]"); break;
       case 1: printf("[< ON                >]"); break;
@@ -3353,17 +3727,9 @@ bool displayOptionsMenu()
     printf(" fixes VQ glitches on VERY FAST/+");
     printf("\n");
 
-    // --- Row: TEX CLAMP FIX - per-polygon wrap mode on cached textures ---
-    printf("%s TEX CLAMP FIX  : ", (selectedRow == OPT_TEX_CLAMP_FIX) ? MENU_CURSOR : " ");
-    switch (g_tex_clamp_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< ON (PER POLYGON)  >]"); break;
-    }
-    printf(" fix streaked/stretched textures");
-    printf("\n");
 
     // --- Row: Frameskipping ---
-    printf("%s FRAMESKIPPING  : ", (selectedRow == OPT_FRAMESKIP) ? MENU_CURSOR : " ");
+    printf("%s FRAMESKIPPING  : ", (selectedRow == OPT_FRAMESKIP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_frameskip_preset) {
       case 0: printf("[< 0 (DEFAULT)       >]"); break;
       case 1: printf("[< 1                 >]"); break;
@@ -3371,10 +3737,11 @@ bool displayOptionsMenu()
       case 3: printf("[< AUTO              >]"); break;
       case 4: printf("[< AUTO MAX          >]"); break;
     }
+    printf(" AUTO = Lower FPS but 100%% speed");
     printf("\n");
 
     // --- Row: 2D Framebuffer ---
-    printf("%s 2D FRAMEBUFFER : ", (selectedRow == OPT_FRAMEBUFFER_2D) ? MENU_CURSOR : " ");
+    printf("%s 2D FRAMEBUFFER : ", (selectedRow == OPT_FRAMEBUFFER_2D) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_framebuffer_2d) {
       case 0: printf("[< NO                >]"); break;
       case 1: printf("[< YES               >]"); break;
@@ -3383,15 +3750,16 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Advanced Alpha ---
-    printf("%s ADVANCED ALPHA : ", (selectedRow == OPT_ADV_ALPHA) ? MENU_CURSOR : " ");
+    printf("%s ADVANCED ALPHA : ", (selectedRow == OPT_ADV_ALPHA) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_advanced_alpha_preset) {
       case 0: printf("[< NO                >]"); break;
       case 1: printf("[< YES (DEFAULT)     >]"); break;
     }
+    printf(" Alpha = Transparency");
     printf("\n");
 
     // --- Row: Blend Mode ---
-    printf("%s > BLEND MODE   : ", (selectedRow == OPT_BLEND_MODE) ? MENU_CURSOR : " ");
+    printf("%s > BLEND MODE   : ", (selectedRow == OPT_BLEND_MODE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_blend_mode_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (CORRECT)      >]"); break;
@@ -3400,7 +3768,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Blend FPS Boost ---
-    printf("%s >> FPS BOOST   : ", (selectedRow == OPT_BLEND_FPS_BOOST) ? MENU_CURSOR : " ");
+    printf("%s >> FPS BOOST   : ", (selectedRow == OPT_BLEND_FPS_BOOST) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_blend_fps_boost_preset) {
       case 0: printf("[< OFF (CORRECT)     >]"); break;
       case 1: printf("[< ON (FASTER)       >]"); break;
@@ -3409,7 +3777,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Punch-Through ---
-    printf("%s PUNCH THROUGH  : ", (selectedRow == OPT_PUNCH_THROUGH) ? MENU_CURSOR : " ");
+    printf("%s PUNCH THROUGH  : ", (selectedRow == OPT_PUNCH_THROUGH) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_punch_through_preset) {
       case 0: printf("[< OFF (FASTER)      >]"); break;
       case 1: printf("[< ON (CORRECT)      >]"); break;
@@ -3418,7 +3786,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Translucent depth sort ---
-    printf("%s TRANS SORT     : ", (selectedRow == OPT_TRANS_SORT) ? MENU_CURSOR : " ");
+    printf("%s TRANS SORT     : ", (selectedRow == OPT_TRANS_SORT) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_trans_sort_preset) {
       case 0: printf("[< OFF (FASTER)      >]"); break;
       case 1: printf("[< ON (CORRECT)      >]"); break;
@@ -3427,7 +3795,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Render to texture ---
-    printf("%s RENDER TO TEX  : ", (selectedRow == OPT_RENDER_TO_TEXTURE) ? MENU_CURSOR : " ");
+    printf("%s RENDER TO TEX  : ", (selectedRow == OPT_RENDER_TO_TEXTURE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_render_to_texture_preset) {
       case 0: printf("[< OFF (FASTER)      >]"); break;
       case 1: printf("[< ON (CORRECT)      >]"); break;
@@ -3438,14 +3806,14 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Split-screen multiplayer ---
-    printf("%s SPLIT SCREEN   : ", (selectedRow == OPT_SPLIT_SCREEN) ? MENU_CURSOR : " ");
+    printf("%s SPLIT SCREEN   : ", (selectedRow == OPT_SPLIT_SCREEN) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_split_screen_preset) {
       case 0: printf("[< OFF (FASTER)      >]"); break;
       case 1: printf("[< TILE CLIP (1 PASS)>]"); break;
       case 2: printf("[< MULTI-PASS (2P)   >]"); break;
       case 3: printf("[< BOTH              >]"); break;
     }
-    printf(" 2P viewports, Racing Games");
+    printf(" For 2P/3P/4P. OFF if just 1P");
     printf("\n\n");
 
     printOptionsFooter();
@@ -3453,7 +3821,7 @@ bool displayOptionsMenu()
 
     if (optionsPage == 1) {
     // --- Row: FMV Format ---
-    printf("%s FMV FORMAT     : ", (selectedRow == OPT_FMV_FORMAT) ? MENU_CURSOR : " ");
+    printf("%s FMV FORMAT     : ", (selectedRow == OPT_FMV_FORMAT) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_fmv_format_preset) {
       case 0: printf("[< CMPR (DXT1)       >]"); break;
       case 1: printf("[< RGBA8             >]"); break;
@@ -3464,7 +3832,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: YUV422 source pitch ---
-    printf("%s YUV STRIDE     : ", (selectedRow == OPT_YUV_STRIDE) ? MENU_CURSOR : " ");
+    printf("%s YUV STRIDE     : ", (selectedRow == OPT_YUV_STRIDE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_yuv_stride_preset) {
       case 0: printf("[< OFF (DECLARED)    >]"); break;
       case 1: printf("[< AUTO (FMV ONLY)   >]"); break;
@@ -3474,17 +3842,9 @@ bool displayOptionsMenu()
     printf(" TEXCTL if FMV still messy");
     printf("\n");
 
-    // --- Row: Twiddled YUV422 texture decode fix ---
-    printf("%s YUV TWIDDLE FIX: ", (selectedRow == OPT_YUV_TWIDDLE_FIX) ? MENU_CURSOR : " ");
-    switch (g_yuv_twiddle_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< ON (CORRECT)      >]"); break;
-    }
-    printf(" green YUV art (VF3tb FIRST MATCH)");
-    printf("\n");
 
     // --- Row: Intensity Color Fix ---
-    printf("%s VERTEX COLOR   : ", (selectedRow == OPT_VERTEX_COLOR) ? MENU_CURSOR : " ");
+    printf("%s VERTEX COLOR   : ", (selectedRow == OPT_VERTEX_COLOR) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_vertex_color_preset) {
       case 0: printf("[< OFF (GRAY SCALE)  >]"); break;
       case 1: printf("[< ON                >]"); break;
@@ -3493,7 +3853,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Sprite base colour ---
-    printf("%s SPRITE COLOR   : ", (selectedRow == OPT_SPRITE_COLOR) ? MENU_CURSOR : " ");
+    printf("%s SPRITE COLOR   : ", (selectedRow == OPT_SPRITE_COLOR) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_sprite_color_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (DEFAULT)      >]"); break;
@@ -3502,7 +3862,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Vertex alpha on ARGB1555 ---
-    printf("%s VTX ALPHA      : ", (selectedRow == OPT_VTX_ALPHA) ? MENU_CURSOR : " ");
+    printf("%s VTX ALPHA      : ", (selectedRow == OPT_VTX_ALPHA) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_vtx_alpha_preset) {
       case 0: printf("[< OFF (FORCE OPAQUE)>]"); break;
       case 1: printf("[< ON (USE TSP.UseA) >]"); break;
@@ -3511,7 +3871,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: TSP.IgnoreTexAlpha ---
-    printf("%s TEX ALPHA      : ", (selectedRow == OPT_TEX_ALPHA) ? MENU_CURSOR : " ");
+    printf("%s TEX ALPHA      : ", (selectedRow == OPT_TEX_ALPHA) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_tex_alpha_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (IgnoreTexA)   >]"); break;
@@ -3520,7 +3880,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: honour PCW.ListType for the blend state ---
-    printf("%s PCW LISTTYPE   : ", (selectedRow == OPT_PCW_LIST) ? MENU_CURSOR : " ");
+    printf("%s PCW LISTTYPE   : ", (selectedRow == OPT_PCW_LIST) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_pcw_list_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< BLEND             >]"); break;
@@ -3530,7 +3890,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: TA_GUARD - skip bad TA records instead of die()/wild call (ta.h) ---
-    printf("%s TA GUARD       : ", (selectedRow == OPT_TA_GUARD) ? MENU_CURSOR : " ");
+    printf("%s TA GUARD       : ", (selectedRow == OPT_TA_GUARD) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_ta_guard_preset) {
       case 0: printf("[< OFF (DIE)         >]"); break;
       case 1: printf("[< ON (SKIP RECORD)  >]"); break;
@@ -3539,7 +3899,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: INF_VTX - cut 1/W=+inf vertices out of strips (gxRend.cpp) ---
-    printf("%s INF VERTEX DROP: ", (selectedRow == OPT_INF_VTX) ? MENU_CURSOR : " ");
+    printf("%s INF VERTEX DROP: ", (selectedRow == OPT_INF_VTX) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_inf_vtx_preset) {
       case 0: printf("[< OFF (NAN TO GX)   >]"); break;
       case 1: printf("[< ON (SPLIT STRIP)  >]"); break;
@@ -3548,7 +3908,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Decal Alpha Fix ---
-    printf("%s DECAL ALPHA    : ", (selectedRow == OPT_DECAL_ALPHA) ? MENU_CURSOR : " ");
+    printf("%s DECAL ALPHA    : ", (selectedRow == OPT_DECAL_ALPHA) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_decal_alpha_preset) {
       case 0: printf("[< OFF (FASTER)      >]"); break;
       case 1: printf("[< ON (CORRECT)      >]"); break;
@@ -3556,8 +3916,9 @@ bool displayOptionsMenu()
     printf(" Fix Crazy Taxi's cars");
     printf("\n");
 
+
     // --- Row: 2D sprite seam fix (half-texel inset) ---
-    printf("%s SEAM FIX       : ", (selectedRow == OPT_SEAM_FIX) ? MENU_CURSOR : " ");
+    printf("%s SEAM FIX       : ", (selectedRow == OPT_SEAM_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_seam_fix_preset) {
       case 0: printf("[< OFF (A BIT FASTER)>]"); break;
       case 1: printf("[< ON (DEFAULT)      >]"); break;
@@ -3566,7 +3927,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: PVR fog ---
-    printf("%s FOG            : ", (selectedRow == OPT_FOG) ? MENU_CURSOR : " ");
+    printf("%s FOG            : ", (selectedRow == OPT_FOG) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_fog_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (PER POLY)     >]"); break;
@@ -3575,7 +3936,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: FOG_INDEX - fog table indexed by density/W (gxRend.cpp FogTableLookup) ---
-    printf("%s FOG INDEX FIX  : ", (selectedRow == OPT_FOG_INDEX) ? MENU_CURSOR : " ");
+    printf("%s FOG INDEX FIX  : ", (selectedRow == OPT_FOG_INDEX) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_fog_index_preset) {
       case 0: printf("[< OFF (W*DENSITY)   >]"); break;
       case 1: printf("[< ON (DENSITY/W)    >]"); break;
@@ -3584,7 +3945,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Background polygon rendering ---
-    printf("%s BG POLYGON     : ", (selectedRow == OPT_BG_POLY) ? MENU_CURSOR : " ");
+    printf("%s BG POLYGON     : ", (selectedRow == OPT_BG_POLY) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_bg_poly_preset) {
       case 0: printf("[< OFF (FASTER)      >]"); break;
       case 1: printf("[< ON (CORRECT)      >]"); break;
@@ -3593,7 +3954,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: RGB565 Opaque Alpha ---
-    printf("%s RGB565 ALPHA   : ", (selectedRow == OPT_RGB565_OPAQUE_ALPHA) ? MENU_CURSOR : " ");
+    printf("%s RGB565 ALPHA   : ", (selectedRow == OPT_RGB565_OPAQUE_ALPHA) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_rgb565_opaque_alpha_preset) {
       case 0: printf("[< OFF (FMT0 ONLY)   >]"); break;
       case 1: printf("[< ON (FMT0+FMT1)    >]"); break;
@@ -3601,8 +3962,9 @@ bool displayOptionsMenu()
     printf(" OFF for POD2");
     printf("\n");
 
+
     // --- Row: Jojo Fix ---
-    printf("%s JOJO FIX       : ", (selectedRow == OPT_JOJO_FIX) ? MENU_CURSOR : " ");
+    printf("%s JOJO FIX       : ", (selectedRow == OPT_JOJO_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jojo_fix_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (DEFAULT)      >]"); break;
@@ -3611,7 +3973,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Offset (specular) color ---
-    printf("%s OFFSET COLOR   : ", (selectedRow == OPT_OFFSET_COLOR) ? MENU_CURSOR : " ");
+    printf("%s OFFSET COLOR   : ", (selectedRow == OPT_OFFSET_COLOR) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_offset_color_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (CORRECT)      >]"); break;
@@ -3620,7 +3982,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: 4BPP ---
-    printf("%s 4BPP MODE      : ", (selectedRow == OPT_4BPP) ? MENU_CURSOR : " ");
+    printf("%s 4BPP MODE      : ", (selectedRow == OPT_4BPP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_4bpp_preset) {
       case 0: printf("[< I4 STUB           >]"); break;
       case 1: printf("[< 4BPP OPTIMIZED    >]"); break;
@@ -3631,7 +3993,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: 8BPP ---
-    printf("%s 8BPP MODE      : ", (selectedRow == OPT_8BPP) ? MENU_CURSOR : " ");
+    printf("%s 8BPP MODE      : ", (selectedRow == OPT_8BPP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_8bpp_preset) {
       case 0: printf("[< I8 STUB           >]"); break;
       case 1: printf("[< 8BPP OPTIMIZED    >]"); break;
@@ -3646,13 +4008,13 @@ bool displayOptionsMenu()
 
     if (optionsPage == 2) {
     // --- Row: legacy (1bb8c27) depth pipeline ---
-    printf("%s LEGACY DEPTH   : ", (selectedRow == OPT_LEGACY_DEPTH) ? MENU_CURSOR : " ");
+    printf("%s LEGACY DEPTH   : ", (selectedRow == OPT_LEGACY_DEPTH) ? MENU_CURSOR : MENU_NOCURSOR);
     printf(g_legacy_depth_preset ? "[< ON                >]" : "[< OFF               >]");
     printf(" Overrides FIXED DEPTH");
     printf("\n");
 
     // --- Row: Depth clip behaviour ---
-    printf("%s DEPTH CLIP     : ", (selectedRow == OPT_DEPTH_CLIP) ? MENU_CURSOR : " ");
+    printf("%s DEPTH CLIP     : ", (selectedRow == OPT_DEPTH_CLIP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_depth_clip_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< NEAR MARGIN (WII) >]"); break;
@@ -3662,7 +4024,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Fixed depth projection ---
-    printf("%s FIXED DEPTH    : ", (selectedRow == OPT_FIXED_DEPTH) ? MENU_CURSOR : " ");
+    printf("%s FIXED DEPTH    : ", (selectedRow == OPT_FIXED_DEPTH) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_fixed_depth_preset) {
       case 0: printf("[< OFF (DYNAMIC)     >]"); break;
       case 1: printf("[< WIDE (BUGGY)      >]"); break;
@@ -3671,8 +4033,15 @@ bool displayOptionsMenu()
     printf(" fixed near/far planes. Z-Fighting");
     printf("\n");
 
+    // --- Row: FAR_CLAMP - depth floor for far vertices (gxRend.cpp) ---
+    // 77-col budget: cursor+label 18 + value 23 + this text must stay <= 36.
+    printf("%s FAR CLAMP      : ", (selectedRow == OPT_FAR_CLAMP) ? MENU_CURSOR : MENU_NOCURSOR);
+    printf(g_far_clamp_preset ? "[< ON (W 100000)     >]" : "[< OFF (W 10000)     >]");
+    printf(" far scenery depth order");
+    printf("\n");
+
     // --- Row: HUD pass (rescue HUD clipped by fixed_depth=tight) ---
-    printf("%s HUD PASS       : ", (selectedRow == OPT_HUD_PASS) ? MENU_CURSOR : " ");
+    printf("%s HUD PASS       : ", (selectedRow == OPT_HUD_PASS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_hud_pass_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< OVERLAY (NO ZW)   >]"); break;
@@ -3682,7 +4051,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Sub-pass depth-only Z clear ---
-    printf("%s SUBPASS ZCLEAR : ", (selectedRow == OPT_SUBPASS_ZCLEAR) ? MENU_CURSOR : " ");
+    printf("%s SUBPASS ZCLEAR : ", (selectedRow == OPT_SUBPASS_ZCLEAR) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_subpass_zclear_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON                >]"); break;
@@ -3691,7 +4060,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: PPZ Write ---
-    printf("%s PPZ_WRITE      : ", (selectedRow == OPT_PPZ_WRITE) ? MENU_CURSOR : " ");
+    printf("%s PPZ_WRITE      : ", (selectedRow == OPT_PPZ_WRITE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_ppz_write_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (DEFAULT)      >]"); break;
@@ -3700,7 +4069,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Per-poly ISP depth compare (isp.DepthMode) ---
-    printf("%s ISP DEPTH FUNC : ", (selectedRow == OPT_ISP_DEPTH_FUNC) ? MENU_CURSOR : " ");
+    printf("%s ISP DEPTH FUNC : ", (selectedRow == OPT_ISP_DEPTH_FUNC) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_isp_depth_func_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (OPAQUE/PT)    >]"); break;
@@ -3710,7 +4079,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Per-poly ISP backface cull (isp.CullMode) ---
-    printf("%s ISP CULL       : ", (selectedRow == OPT_ISP_CULL) ? MENU_CURSOR : " ");
+    printf("%s ISP CULL       : ", (selectedRow == OPT_ISP_CULL) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_isp_cull_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON                >]"); break;
@@ -3720,7 +4089,7 @@ bool displayOptionsMenu()
     printf("\n\n");
 
     // --- Row: Per-pixel autosort (depth peeling) ---
-    printf("%s AUTOSORT       : ", (selectedRow == OPT_AUTOSORT) ? MENU_CURSOR : " ");
+    printf("%s AUTOSORT       : ", (selectedRow == OPT_AUTOSORT) ? MENU_CURSOR : MENU_NOCURSOR);
     if (g_autosort_preset <= 0)
       printf("[< OFF (LEGACY)      >]");
     else
@@ -3729,7 +4098,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Layer Sort (layer-tiered translucent sort) ---
-    printf("%s LAYER SORT     : ", (selectedRow == OPT_LAYER_SORT) ? MENU_CURSOR : " ");
+    printf("%s LAYER SORT     : ", (selectedRow == OPT_LAYER_SORT) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_layer_sort_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (TR TIER SORT) >]"); break;
@@ -3738,7 +4107,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: PVR list-type render order (OP before TR, whatever the TA order) ---
-    printf("%s LIST ORDER     : ", (selectedRow == OPT_LIST_ORDER) ? MENU_CURSOR : " ");
+    printf("%s LIST ORDER     : ", (selectedRow == OPT_LIST_ORDER) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_list_order_preset) {
       case 0: printf("[< OFF (TA ORDER)    >]"); break;
       case 1: printf("[< ON (OPAQUE FIRST) >]"); break;
@@ -3746,10 +4115,8 @@ bool displayOptionsMenu()
     printf(" if bg covers the game (Puyo Puyo)");
     printf("\n");
 
-    printf("\n");
-
     // --- Row: PVR horizontal X-Scaler ---
-    printf("%s X SCALER       : ", (selectedRow == OPT_X_SCALER) ? MENU_CURSOR : " ");
+    printf("%s X SCALER       : ", (selectedRow == OPT_X_SCALER) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_x_scaler_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (DEFAULT)      >]"); break;
@@ -3758,7 +4125,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: PVR vertical Y-Scaler (SCALER_CTL.vscalefactor) ---
-    printf("%s Y SCALER       : ", (selectedRow == OPT_Y_SCALER) ? MENU_CURSOR : " ");
+    printf("%s Y SCALER       : ", (selectedRow == OPT_Y_SCALER) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_y_scaler_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (VSCALEFACTOR) >]"); break;
@@ -3767,7 +4134,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: PVR horizontal H-Scaler (VO_CONTROL.pixel_double) ---
-    printf("%s H SCALER       : ", (selectedRow == OPT_H_SCALER) ? MENU_CURSOR : " ");
+    printf("%s H SCALER       : ", (selectedRow == OPT_H_SCALER) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_h_scaler_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (PIXEL DOUBLE) >]"); break;
@@ -3776,7 +4143,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Forced canvas width (240p scenes) ---
-    printf("%s CANVAS WIDTH   : ", (selectedRow == OPT_CANVAS_WIDTH) ? MENU_CURSOR : " ");
+    printf("%s CANVAS WIDTH   : ", (selectedRow == OPT_CANVAS_WIDTH) ? MENU_CURSOR : MENU_NOCURSOR);
     if (g_canvas_width_preset <= 0)
       printf("[< OFF (640, LEGACY) >]");
     else
@@ -3785,7 +4152,7 @@ bool displayOptionsMenu()
     printf("\n\n");
 
     // --- Row: Native polygon offset (Z-texture bias, PT list) ---
-    printf("%s POLY OFFSET    : ", (selectedRow == OPT_POLY_OFFSET) ? MENU_CURSOR : " ");
+    printf("%s POLY OFFSET    : ", (selectedRow == OPT_POLY_OFFSET) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_poly_offset_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< TIER 1            >]"); break;
@@ -3800,7 +4167,7 @@ bool displayOptionsMenu()
 
     if (optionsPage == 3) {
     // --- Row: Audio queue pacing (settings.emulator.AudioBuffers) ---
-    printf("%s AUDIO BUFFERS  : ", (selectedRow == OPT_AUDIO_BUFFERS) ? MENU_CURSOR : " ");
+    printf("%s AUDIO BUFFERS  : ", (selectedRow == OPT_AUDIO_BUFFERS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_audio_buffers_preset) {
       case -1: printf("[< DEFAULT (SAVED)   >]"); break;
       case  0: printf("[< 0 (FREE RUN)      >]"); break;
@@ -3813,7 +4180,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Audio block size (wii/wii_audio.cpp, samples per ASND buffer) ---
-    printf("%s AUDIO BLOCK    : ", (selectedRow == OPT_AUDIO_BLOCK) ? MENU_CURSOR : " ");
+    printf("%s AUDIO BLOCK    : ", (selectedRow == OPT_AUDIO_BLOCK) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_audio_block_preset) {
       case 0: printf("[< 1024 (23MS, 109%%) >]"); break;
       case 1: printf("[< 1536 (35MS, 163%%) >]"); break;
@@ -3823,7 +4190,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Dynamic rate control (wii/wii_audio.cpp pitch trim) ---
-    printf("%s AUDIO DRC      : ", (selectedRow == OPT_AUDIO_DRC) ? MENU_CURSOR : " ");
+    printf("%s AUDIO DRC      : ", (selectedRow == OPT_AUDIO_DRC) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_audio_drc_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< GENTLE (+-1%%)     >]"); break;
@@ -3833,8 +4200,17 @@ bool displayOptionsMenu()
     printf(" retunes output to kill crackle");
     printf("\n");
 
+    // --- Row: SOUND_CLOCK - ARM7 + AICA on the real clock (plugs/vbaARM/arm_aica.cpp) ---
+    printf("%s SOUND CLOCK    : ", (selectedRow == OPT_SOUND_CLOCK) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_sound_clock_preset) {
+      case 0: printf("[< EMULATED (EXACT)  >]"); break;
+      case 1: printf("[< REAL TIME         >]"); break;
+    }
+    printf(" per game: music tempo if slow");
+    printf("\n");
+
     // --- Row: CDDA music (GD-ROM CD audio tracks) ---
-    printf("%s CDDA MUSIC     : ", (selectedRow == OPT_CDDA) ? MENU_CURSOR : " ");
+    printf("%s CDDA MUSIC     : ", (selectedRow == OPT_CDDA) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_cdda_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (CD MUSIC)     >]"); break;
@@ -3842,26 +4218,19 @@ bool displayOptionsMenu()
     printf(" (GD-ROM CD audio tracks)");
     printf("\n");
 
-    // --- Row: CDDA_PAUSE_FIX - CD audio pause keeps its position (gdromv3.cpp) ---
-    printf("%s CDDA PAUSE FIX : ", (selectedRow == OPT_CDDA_PAUSE_FIX) ? MENU_CURSOR : " ");
-    switch (g_cdda_pause_fix_preset) {
-      case 0: printf("[< OFF (TO FAD 150)  >]"); break;
-      case 1: printf("[< ON (KEEP POS)     >]"); break;
+    // --- Row: CDDA_CLOCK - CD audio on its own real-time voice (wii/wii_audio.cpp) ---
+    printf("%s CDDA CLOCK     : ", (selectedRow == OPT_CDDA_CLOCK) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_cdda_clock_preset) {
+      case 0: printf("[< EMULATED (LEGACY) >]"); break;
+      case 1: printf("[< REAL TIME (DRIVE) >]"); break;
     }
-    printf(" music resumes after a pause");
+    printf(" CD music keeps tempo if slow");
     printf("\n");
 
-    // --- Row: CDDA_STATE_FIX - Flycast CD-DA play/pause/end/read rules (gdromv3.cpp) ---
-    printf("%s CDDA STATE FIX : ", (selectedRow == OPT_CDDA_STATE_FIX) ? MENU_CURSOR : " ");
-    switch (g_cdda_state_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< ON (FLYCAST)      >]"); break;
-    }
-    printf(" play/pause/end/read rules");
-    printf("\n");
+
 
     // --- Row: Mute 16-bit PCM channels (ChuChu Rocket SFX workaround) ---
-    printf("%s MUTE 16BIT PCM : ", (selectedRow == OPT_MUTE_PCM16) ? MENU_CURSOR : " ");
+    printf("%s MUTE 16BIT PCM : ", (selectedRow == OPT_MUTE_PCM16) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_mute_pcm16_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (SILENCE 16B)  >]"); break;
@@ -3870,7 +4239,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: AICA fast mixer (plugs/nullAICA/sgc_if.cpp GenerateAllFast) ---
-    printf("%s AICA FAST      : ", (selectedRow == OPT_AICA_FAST) ? MENU_CURSOR : " ");
+    printf("%s AICA FAST      : ", (selectedRow == OPT_AICA_FAST) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_aica_fast_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (FASTER)       >]"); break;
@@ -3878,8 +4247,19 @@ bool displayOptionsMenu()
     printf(" same sound, less CPU");
     printf("\n");
 
+    // --- Row: AICA_REL_CULL - end quiet Release tails early (sgc_if.cpp ChannelStepFast) ---
+    printf("%s AICA REL CULL  : ", (selectedRow == OPT_AICA_REL_CULL) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_aica_rel_cull_preset) {
+      case 0: printf("[< OFF (EXACT)       >]"); break;
+      case 1: printf("[< ON (-72 DB TAILS) >]"); break;
+      case 2: printf("[< ON (-60 DB TAILS) >]"); break;
+      case 3: printf("[< ON (-48 DB TAILS) >]"); break;
+    }
+    printf(" per game: Sega Tetris");
+    printf("\n");
+
     // --- Row: ADPCM_LOOP - looped ADPCM keeps its LSA decoder state (sgc_if.cpp) ---
-    printf("%s ADPCM LOOP FIX : ", (selectedRow == OPT_ADPCM_LOOP) ? MENU_CURSOR : " ");
+    printf("%s ADPCM LOOP FIX : ", (selectedRow == OPT_ADPCM_LOOP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_adpcm_loop_preset) {
       case 0: printf("[< OFF (RESET/LAP)   >]"); break;
       case 1: printf("[< ON (KEEP STATE)   >]"); break;
@@ -3888,7 +4268,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: ARM7 sound-CPU speed divider (plugs/vbaARM/arm_aica.cpp) ---
-    printf("%s ARM7 SPEED     : ", (selectedRow == OPT_ARM7_SPEED) ? MENU_CURSOR : " ");
+    printf("%s ARM7 SPEED     : ", (selectedRow == OPT_ARM7_SPEED) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_arm7_speed_preset) {
       case 0: printf("[< 10MHZ (DEFAULT)   >]"); break;
       case 1: printf("[< 5MHZ (FASTER)     >]"); break;
@@ -3898,7 +4278,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: ARM7 JIT (plugs/vbaARM/arm7_jit.cpp) ---
-    printf("%s ARM7 JIT       : ", (selectedRow == OPT_ARM7_JIT) ? MENU_CURSOR : " ");
+    printf("%s ARM7 JIT       : ", (selectedRow == OPT_ARM7_JIT) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_arm7_jit_preset) {
       case 0: printf("[< OFF (INTERPRETER) >]"); break;
       case 1: printf("[< ON (BASIC)        >]"); break;
@@ -3911,7 +4291,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: ARM7 slice batching (plugs/vbaARM/arm_aica.cpp) ---
-    printf("%s ARM7 BATCH     : ", (selectedRow == OPT_ARM7_BATCH) ? MENU_CURSOR : " ");
+    printf("%s ARM7 BATCH     : ", (selectedRow == OPT_ARM7_BATCH) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_arm7_batch_preset) {
       case 2:  printf("[< 2 (BATCHED)       >]"); break;
       case 4:  printf("[< 4 (BATCHED)       >]"); break;
@@ -3923,7 +4303,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: ARM7 unaligned STR writes the aligned word (plugs/vbaARM/arm_mem.cpp) ---
-    printf("%s ARM7 STR ALIGN : ", (selectedRow == OPT_ARM7_STR_ALIGN) ? MENU_CURSOR : " ");
+    printf("%s ARM7 STR ALIGN : ", (selectedRow == OPT_ARM7_STR_ALIGN) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_arm7_str_align_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (ALIGNED WORD) >]"); break;
@@ -3931,17 +4311,9 @@ bool displayOptionsMenu()
     printf(" ChuChu SFX echo/slow fix");
     printf("\n");
 
-    // --- Row: ARM7_RESET_FIX - ARM7 reset enters SVC, clears the FIQ latch (arm7.cpp) ---
-    printf("%s ARM7 RESET FIX : ", (selectedRow == OPT_ARM7_RESET_FIX) ? MENU_CURSOR : " ");
-    switch (g_arm7_reset_fix_preset) {
-      case 0: printf("[< OFF (SYSTEM MODE) >]"); break;
-      case 1: printf("[< ON (SVC + LATCH)  >]"); break;
-    }
-    printf(" sound CPU reset like real HW");
-    printf("\n");
 
     // --- Row: AICA_RACE - Flycast G2-DMA / AICA IRQ timing rules (aica_if.cpp, aica.cpp) ---
-    printf("%s AICA RACE FIX  : ", (selectedRow == OPT_AICA_RACE) ? MENU_CURSOR : " ");
+    printf("%s AICA RACE FIX  : ", (selectedRow == OPT_AICA_RACE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_aica_race_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (FLYCAST)      >]"); break;
@@ -3949,8 +4321,17 @@ bool displayOptionsMenu()
     printf(" DMA/IRQ timing: Looney Tunes");
     printf("\n");
 
+    // --- Row: AICA_DMA_READ - G2 DMA sound RAM -> system RAM (aica_if.cpp) ---
+    printf("%s AICA DMA READ  : ", (selectedRow == OPT_AICA_DMA_READ) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_aica_dma_read_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (FLYCAST)      >]"); break;
+    }
+    printf(" sound RAM -> RAM copy (Flycast)");
+    printf("\n");
+
     // --- Row: AICA_CA_CLAMP - game workaround, CA read clamped below LEA (sgc_if.cpp) ---
-    printf("%s AICA CA CLAMP  : ", (selectedRow == OPT_AICA_CA_CLAMP) ? MENU_CURSOR : " ");
+    printf("%s AICA CA CLAMP  : ", (selectedRow == OPT_AICA_CA_CLAMP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_aica_ca_clamp_preset) {
       case 0: printf("[< OFF (REAL HW)     >]"); break;
       case 1: printf("[< ON (LEA-3)        >]"); break;
@@ -3981,7 +4362,7 @@ bool displayOptionsMenu()
 
     if (optionsPage == 4) {
     // --- Row: Accuracy (interpreter / scheduler timing) ---
-    printf("%s ACCURACY INT   : ", (selectedRow == OPT_ACCURACY_INT) ? MENU_CURSOR : " ");
+    printf("%s ACCURACY INT   : ", (selectedRow == OPT_ACCURACY_INT) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_accuracy_int_preset) {
       case 0: printf("[< FAST (DEFAULT)    >]"); break;
       case 1: printf("[< BALANCED          >]"); break;
@@ -3991,7 +4372,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Accuracy (FPU FIPR/FTRV precision) ---
-    printf("%s ACCURACY FPU   : ", (selectedRow == OPT_ACCURACY_FPU) ? MENU_CURSOR : " ");
+    printf("%s ACCURACY FPU   : ", (selectedRow == OPT_ACCURACY_FPU) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_accuracy_fpu_preset) {
       case 0: printf("[< FAST (DEFAULT)    >]"); break;
       case 1: printf("[< BALANCED          >]"); break;
@@ -4001,7 +4382,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Async render (CPU/GPU overlap) ---
-    printf("%s ASYNC RENDER   : ", (selectedRow == OPT_ASYNC_RENDER) ? MENU_CURSOR : " ");
+    printf("%s ASYNC RENDER   : ", (selectedRow == OPT_ASYNC_RENDER) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_async_render_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (FASTER)       >]"); break;
@@ -4009,8 +4390,17 @@ bool displayOptionsMenu()
     printf(" use GPU, cost 1 frame input-lag");
     printf("\n");
 
+    // --- Row: VBLANK FLIP FIX - flip at the vblank, last render of the vblank wins ---
+    printf("%s VBLANK FLIP FIX: ", (selectedRow == OPT_VBL_FLIP_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_vbl_flip_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (DEFAULT)      >]"); break;
+    }
+    printf(" 2 renders/vblank (Toy Racer)");
+    printf("\n");
+
     // --- Row: Hardware-like render/list IRQ delays ---
-    printf("%s RENDER DELAY   : ", (selectedRow == OPT_RENDER_DELAY) ? MENU_CURSOR : " ");
+    printf("%s RENDER DELAY   : ", (selectedRow == OPT_RENDER_DELAY) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_render_delay_preset) {
       case 0: printf("[< OFF (FASTER)      >]"); break;
       case 1: printf("[< ON (HW-LIKE)      >]"); break;
@@ -4020,7 +4410,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: TMEM texture cache ---
-    printf("%s TMEM CACHE     : ", (selectedRow == OPT_TMEM_CACHE) ? MENU_CURSOR : " ");
+    printf("%s TMEM CACHE     : ", (selectedRow == OPT_TMEM_CACHE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_tmem_cache_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (FASTER?)      >]"); break;
@@ -4029,7 +4419,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: SH4 underclock (effective CPU clock; see plugin_types.h) ---
-    printf("%s SH4 CLOCK      : ", (selectedRow == OPT_SH4_CLOCK) ? MENU_CURSOR : " ");
+    printf("%s SH4 CLOCK      : ", (selectedRow == OPT_SH4_CLOCK) ? MENU_CURSOR : MENU_NOCURSOR);
     if (g_sh4_clock_preset >= 200)
       printf("[< 200MHZ (FULL)     >]");
     else
@@ -4038,7 +4428,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: DISC_BULK - one fseek+fread per RUN of sectors, not per sector ---
-    printf("%s DISC BULK READ : ", (selectedRow == OPT_DISC_BULK) ? MENU_CURSOR : " ");
+    printf("%s DISC BULK READ : ", (selectedRow == OPT_DISC_BULK) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_disc_bulk_preset) {
       case 0: printf("[< OFF (PER SECTOR)  >]"); break;
       case 1: printf("[< ON (BULK, GDI/ISO)>]"); break;
@@ -4048,7 +4438,7 @@ bool displayOptionsMenu()
 
     // --- Row: GDROM_DELAY - pace the drive so a stage load arrives over
     //     many frames instead of freezing one (dc/gdrom/gdromv3.cpp) ---
-    printf("%s GDROM DELAY    : ", (selectedRow == OPT_GDROM_DELAY) ? MENU_CURSOR : " ");
+    printf("%s GDROM DELAY    : ", (selectedRow == OPT_GDROM_DELAY) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_gdrom_delay) {
       case 0:    printf("[< OFF (INSTANT)     >]"); break;
       case 1800: printf("[< 1800 KB/S (REAL)  >]"); break;
@@ -4057,17 +4447,9 @@ bool displayOptionsMenu()
     printf(" spreads loads, no frame freeze");
     printf("\n");
 
-    // --- Row: CDI_HDR_FIX - V2/V3 DiscJuggler header offset (cdi.cpp) ---
-    printf("%s CDI HEADER FIX : ", (selectedRow == OPT_CDI_HDR_FIX) ? MENU_CURSOR : " ");
-    switch (g_cdi_hdr_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< ON (CDIRIP RULE)  >]"); break;
-    }
-    printf(" V2/V3 .cdi images load");
-    printf("\n");
 
     // --- Row: FLASH_BROADCAST - flash broadcast byte per disc (dc/dc.cpp) ---
-    printf("%s FLASH BROADCAST: ", (selectedRow == OPT_FLASH_BROADCAST) ? MENU_CURSOR : " ");
+    printf("%s FLASH BROADCAST: ", (selectedRow == OPT_FLASH_BROADCAST) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_flash_broadcast_preset) {
       case 0: printf("[< OFF (FLASH VALUE) >]"); break;
       case 1: printf("[< DISC (IP.BIN)     >]"); break;
@@ -4076,53 +4458,13 @@ bool displayOptionsMenu()
     printf(" PAL flash: 60Hz for NTSC discs");
     printf("\n");
 
-    // --- Row: INTERP_FIX - SH4 interpreter div1/addv/subv/mul.l/mac (sh4_cpu.cpp) ---
-    printf("%s SH4 INTERP FIX : ", (selectedRow == OPT_INTERP_FIX) ? MENU_CURSOR : " ");
-    switch (g_interp_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< ON (MANUAL OPS)   >]"); break;
-    }
-    printf(" div1/addv/subv/mul.l/mac exact");
-    printf("\n");
 
-    // --- Row: GDROM_STAT_FIX - REQ_STAT / GET_SCD position reports (gdromv3.cpp) ---
-    printf("%s GDROM STAT FIX : ", (selectedRow == OPT_GDROM_STAT_FIX) ? MENU_CURSOR : " ");
-    switch (g_gdrom_stat_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< ON (FAD+TRACK)    >]"); break;
-    }
-    printf(" CD position/subcode reports");
-    printf("\n");
 
-    // --- Row: GDROM_HANG_FIX - rare drive commands abort instead of die() (gdromv3.cpp) ---
-    printf("%s GDROM HANG FIX : ", (selectedRow == OPT_GDROM_HANG_FIX) ? MENU_CURSOR : " ");
-    switch (g_gdrom_hang_fix_preset) {
-      case 0: printf("[< OFF (DIE/VERIFY)  >]"); break;
-      case 1: printf("[< ON (ABORT/CLAMP)  >]"); break;
-    }
-    printf(" bad drive cmds no longer hang");
-    printf("\n");
 
-    // --- Row: TOC_FIX - TOC ADR / lead-out / GDI track 2 + sessions (ImgReader) ---
-    printf("%s GDROM TOC FIX  : ", (selectedRow == OPT_TOC_FIX) ? MENU_CURSOR : " ");
-    switch (g_toc_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< ON (ADR1+LEADOUT) >]"); break;
-    }
-    printf(" TOC: ADR, lead-out, GDI track 2");
-    printf("\n");
 
-    // --- Row: SPG_FIX - field bit / HBlank IRQ modes / VBLANK_INT reset (SPG.cpp) ---
-    printf("%s SPG TIMING FIX : ", (selectedRow == OPT_SPG_FIX) ? MENU_CURSOR : " ");
-    switch (g_spg_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< ON (FLYCAST)      >]"); break;
-    }
-    printf(" field bit, HBlank IRQ modes");
-    printf("\n");
 
     // --- Row: GDROM_SPINUP - no-disc drive BUSY 3 s after reset (gdromv3.cpp) ---
-    printf("%s GDROM SPINUP   : ", (selectedRow == OPT_GDROM_SPINUP) ? MENU_CURSOR : " ");
+    printf("%s GDROM SPINUP   : ", (selectedRow == OPT_GDROM_SPINUP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_gdrom_spinup_preset) {
       case 0: printf("[< OFF (NODISC)      >]"); break;
       case 1: printf("[< ON (BUSY 3 SEC)   >]"); break;
@@ -4131,7 +4473,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: RTC_HOST - DC clock from the Wii clock at every boot (nullDC.cpp) ---
-    printf("%s RTC FROM HOST  : ", (selectedRow == OPT_RTC_HOST) ? MENU_CURSOR : " ");
+    printf("%s RTC FROM HOST  : ", (selectedRow == OPT_RTC_HOST) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_rtc_host_preset) {
       case 0: printf("[< OFF (SAVED VALUE) >]"); break;
       case 1: printf("[< ON (WII CLOCK)    >]"); break;
@@ -4140,7 +4482,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: IDLE_KAMUI - Kamui vsync wait loop: 1 turn per slice (decoder.cpp) ---
-    printf("%s IDLE KAMUI     : ", (selectedRow == OPT_IDLE_KAMUI) ? MENU_CURSOR : " ");
+    printf("%s IDLE KAMUI     : ", (selectedRow == OPT_IDLE_KAMUI) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_idle_kamui_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (1 TURN/SLICE) >]"); break;
@@ -4148,8 +4490,17 @@ bool displayOptionsMenu()
     printf(" vsync wait: Ikaruga/Rez/CvS2");
     printf("\n");
 
+    // --- Row: IDLE_HOOK - Sega "while (busy) hook()" wait: 1 turn per slice (decoder.cpp) ---
+    printf("%s IDLE HOOK      : ", (selectedRow == OPT_IDLE_HOOK) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_idle_hook_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (1 TURN/SLICE) >]"); break;
+    }
+    printf(" busy wait: Tetris/ChuChu");
+    printf("\n");
+
     // --- Row: IDLE_SHINOBI - Shinobi idle task walk: 15-slice debt (decoder.cpp) ---
-    printf("%s IDLE SHINOBI   : ", (selectedRow == OPT_IDLE_SHINOBI) ? MENU_CURSOR : " ");
+    printf("%s IDLE SHINOBI   : ", (selectedRow == OPT_IDLE_SHINOBI) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_idle_shinobi_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (DEBT TIL IRQ) >]"); break;
@@ -4158,12 +4509,21 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: IDLE_X3 - per-game idle-rule level: x30 / x3 backward (decoder.cpp) ---
-    printf("%s IDLE X3 BACK   : ", (selectedRow == OPT_IDLE_X3) ? MENU_CURSOR : " ");
+    printf("%s IDLE X3 BACK   : ", (selectedRow == OPT_IDLE_X3) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_idle_x3_preset) {
       case 0: printf("[< OFF (X30, LEGACY) >]"); break;
       case 1: printf("[< ON (X3 BACKWARD)  >]"); break;
     }
     printf(" per game: JSR/Donald Duck");
+    printf("\n");
+
+    // --- Row: MMIO64_FIX - fmov.d pair word order on handler regions (_vmem.cpp) ---
+    printf("%s MMIO PAIR FIX  : ", (selectedRow == OPT_MMIO64_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_mmio64_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (FRn AT ADDR)  >]"); break;
+    }
+    printf(" fmov.d pairs: WSB 2K2 menu");
     printf("\n\n");
 
     printOptionsFooter();
@@ -4171,7 +4531,7 @@ bool displayOptionsMenu()
 
     if (optionsPage == 5) {
     // --- Row: Mipmap generation ---
-    printf("%s MIPMAPS        : ", (selectedRow == OPT_MIPMAP) ? MENU_CURSOR : " ");
+    printf("%s MIPMAPS        : ", (selectedRow == OPT_MIPMAP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_mipmap_preset) {
       case 0: printf("[< OFF (FASTEST)     >]"); break;
       case 1: printf("[< FAST              >]"); break;
@@ -4181,7 +4541,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: TEX WRAP GUARD - no mid-frame recycling of live arena bytes ---
-    printf("%s TEX WRAP GUARD : ", (selectedRow == OPT_TEX_WRAP_GUARD) ? MENU_CURSOR : " ");
+    printf("%s TEX WRAP GUARD : ", (selectedRow == OPT_TEX_WRAP_GUARD) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_tex_wrap_guard_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (SAFE WRAP)    >]"); break;
@@ -4189,27 +4549,21 @@ bool displayOptionsMenu()
     printf(" stop tex corruption in full cache");
     printf("\n");
 
-    // --- Row: DMA_FIX - ch2/PVR/Sort/AICA-G2 DMA correctness fixes ---
-    printf("%s DMA FIX        : ", (selectedRow == OPT_DMA_FIX) ? MENU_CURSOR : " ");
-    switch (g_dma_fix_preset) {
+    // --- Row: PAL STRIDE FIX - palette textures are never stride surfaces ---
+    printf("%s PAL STRIDE FIX : ", (selectedRow == OPT_PAL_STRIDE_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_pal_stride_fix_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (DEFAULT)      >]"); break;
     }
-    printf(" ch2/PVR/Sort/AICA DMA fixes");
+    printf(" 4bpp/8bpp slow: Puzzle Fighter");
     printf("\n");
 
-    // --- Row: MMUCR_FIX - MMU control register at its real bits (ccn.h) ---
-    printf("%s MMUCR FIX      : ", (selectedRow == OPT_MMUCR_FIX) ? MENU_CURSOR : " ");
-    switch (g_mmucr_fix_preset) {
-      case 0: printf("[< OFF (LEGACY)      >]"); break;
-      case 1: printf("[< BITS (AT/TI/URC)  >]"); break;
-      case 2: printf("[< FULL (PS3 TESTED) >]"); break;
-    }
-    printf(" Rez/Ikaruga/Border Down boot");
-    printf("\n");
+
+
+
 
     // --- Row: SCHED - unified cycle-deadline event scheduler ---
-    printf("%s SCHED (ORDER)  : ", (selectedRow == OPT_SCHED) ? MENU_CURSOR : " ");
+    printf("%s SCHED (ORDER)  : ", (selectedRow == OPT_SCHED) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_sched_preset) {
       case 0: printf("[< OFF (CASCADE)     >]"); break;
       case 1: printf("[< ON (DEADLINE)     >]"); break;
@@ -4217,13 +4571,14 @@ bool displayOptionsMenu()
     printf(" hw-order DMA/IRQ completions (exp)");
     printf("\n");
 
+
     // --- Row: exit-combo shutdown (wii/wii_exit.cpp) ---
     // OFF reproduces the old bare exit(0); everything above it quiesces the
     // DSP, the GP, the pads and Bluetooth first, which is what stops the
     // intermittent black-screen hang on the way back to the loader.
     // HOST POLL additionally tests the combo off the emulated scanline
     // counter, so a game that stopped polling Maple can still be exited.
-    printf("%s EXIT FIX       : ", (selectedRow == OPT_EXIT_FIX) ? MENU_CURSOR : " ");
+    printf("%s EXIT FIX       : ", (selectedRow == OPT_EXIT_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_exit_fix_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< SAFE SHUTDOWN     >]"); break;
@@ -4234,7 +4589,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: FLASH_CHIP - flash program/erase command state machine (sh4_area0.cpp) ---
-    printf("%s FLASH CHIP     : ", (selectedRow == OPT_FLASH_CHIP) ? MENU_CURSOR : " ");
+    printf("%s FLASH CHIP     : ", (selectedRow == OPT_FLASH_CHIP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_flash_chip_preset) {
       case 0: printf("[< OFF (PLAIN RAM)   >]"); break;
       case 1: printf("[< ON (AMD COMMANDS) >]"); break;
@@ -4243,7 +4598,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: FLASH_SAVE - write the flash back at exit if it changed (dc.cpp) ---
-    printf("%s FLASH SAVE     : ", (selectedRow == OPT_FLASH_SAVE) ? MENU_CURSOR : " ");
+    printf("%s FLASH SAVE     : ", (selectedRow == OPT_FLASH_SAVE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_flash_save_preset) {
       case 0: printf("[< OFF (NEVER SAVED) >]"); break;
       case 1: printf("[< ON (AT EXIT)      >]"); break;
@@ -4252,7 +4607,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Translucent-list depth write ---
-    printf("%s TRANS ZWRITE   : ", (selectedRow == OPT_TRANS_ZWRITE) ? MENU_CURSOR : " ");
+    printf("%s TRANS ZWRITE   : ", (selectedRow == OPT_TRANS_ZWRITE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_trans_zwrite_preset) {
       case 0: printf("[< OFF (NO OCCLUDE)  >]"); break;
       case 1: printf("[< ON (DEFAULT)      >]"); break;
@@ -4261,7 +4616,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Hokuto Hack (HnK debris VRAM addresses, needs LAYER SORT on page 3) ---
-    printf("%s HOKUTO HACK    : ", (selectedRow == OPT_HOKUTO_HACK) ? MENU_CURSOR : " ");
+    printf("%s HOKUTO HACK    : ", (selectedRow == OPT_HOKUTO_HACK) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_hokuto_hack_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (RAM hack)     >]"); break;
@@ -4275,7 +4630,7 @@ bool displayOptionsMenu()
     // them: the gameplay playfields (puyos go dim behind the grid) and the
     // intro/main screen background (fading UI/logo pieces get buried under
     // it). This sorts both textures back behind everything else at their tier.
-    printf("%s PUYO HACK      : ", (selectedRow == OPT_PUYO_HACK) ? MENU_CURSOR : " ");
+    printf("%s PUYO HACK      : ", (selectedRow == OPT_PUYO_HACK) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_puyo_hack_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (RAM hack)     >]"); break;
@@ -4284,7 +4639,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Dino Crisis inventory preview icon redecode hack (gxRend.cpp DINO_CRISIS_INVENTORY_HACK) ---
-    printf("%s REGINA HACK    : ", (selectedRow == OPT_DINO_CRISIS_INVENTORY_HACK) ? MENU_CURSOR : " ");
+    printf("%s REGINA HACK    : ", (selectedRow == OPT_DINO_CRISIS_INVENTORY_HACK) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_dino_crisis_inventory_hack_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (RAM hack)     >]"); break;
@@ -4293,7 +4648,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: DYNAREC - SH4 core back-end (Dynarec vs Interpreter) ---
-    printf("%s SH4 CORE       : ", (selectedRow == OPT_DYNAREC) ? MENU_CURSOR : " ");
+    printf("%s SH4 CORE       : ", (selectedRow == OPT_DYNAREC) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_dynarec_preset) {
       case 0: printf("[< INTERPRETER       >]"); break;
       case 1: printf("[< DYNAREC (DEFAULT) >]"); break;
@@ -4302,7 +4657,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: skip one texture's strips (bisection aid, address from the cfg) ---
-    printf("%s SKIP TEXTURE   : ", (selectedRow == OPT_DEBUG_SKIP_TEX) ? MENU_CURSOR : " ");
+    printf("%s SKIP TEXTURE   : ", (selectedRow == OPT_DEBUG_SKIP_TEX) ? MENU_CURSOR : MENU_NOCURSOR);
     if (g_debug_skip_tex)
       printf("[< SKIP %06X      >]", (unsigned)g_debug_skip_tex);
     else if (g_debug_skip_tex_saved)
@@ -4317,7 +4672,7 @@ bool displayOptionsMenu()
 
     if (optionsPage == 6) {
     // --- Row: JIT_SBP - Stale Block Protection (dc/sh4/rec_v2/driver.cpp) ---
-    printf("%s JIT SBP        : ", (selectedRow == OPT_JIT_SBP) ? MENU_CURSOR : " ");
+    printf("%s JIT SBP        : ", (selectedRow == OPT_JIT_SBP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_sbp_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< KNOWN (DEFAULT)   >]"); break;
@@ -4327,7 +4682,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_ICI - guest I-cache invalidate handling (dc/sh4/ccn.cpp) ---
-    printf("%s JIT ICI        : ", (selectedRow == OPT_JIT_ICI) ? MENU_CURSOR : " ");
+    printf("%s JIT ICI        : ", (selectedRow == OPT_JIT_ICI) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_ici_preset) {
       case 0: printf("[< CLEAR ALL (DEFLT) >]"); break;
       case 1: printf("[< IGNORE (NEEDS SBP)>]"); break;
@@ -4337,7 +4692,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_LINK_GUARD - static link only into a live exit site ---
-    printf("%s JIT LINK GUARD : ", (selectedRow == OPT_JIT_LINK_GUARD) ? MENU_CURSOR : " ");
+    printf("%s JIT LINK GUARD : ", (selectedRow == OPT_JIT_LINK_GUARD) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_link_guard_preset) {
       case 0: printf("[< OFF (LOG ONLY)    >]"); break;
       case 1: printf("[< ON (SKIP STALE)   >]"); break;
@@ -4346,7 +4701,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: FASTMEM - PPC-MMU branchless JIT memory access ---
-    printf("%s FASTMEM        : ", (selectedRow == OPT_FASTMEM) ? MENU_CURSOR : " ");
+    printf("%s FASTMEM        : ", (selectedRow == OPT_FASTMEM) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_fastmem_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (FASTER)       >]"); break;
@@ -4355,7 +4710,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: BCACHE - flat dynamic-branch dispatch cache ---
-    printf("%s JIT BCACHE     : ", (selectedRow == OPT_BCACHE) ? MENU_CURSOR : " ");
+    printf("%s JIT BCACHE     : ", (selectedRow == OPT_BCACHE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_bcache_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (FLAT)         >]"); break;
@@ -4364,7 +4719,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: DYN_IC - per-site inline cache on dynamic exits ---
-    printf("%s JIT DYN IC     : ", (selectedRow == OPT_DYN_IC) ? MENU_CURSOR : " ");
+    printf("%s JIT DYN IC     : ", (selectedRow == OPT_DYN_IC) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_dyn_ic_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (JSR/JMP)      >]"); break;
@@ -4374,7 +4729,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: FPU_PIN - pin fr[0..15] to PPC f14..f29 ---
-    printf("%s FPU PIN        : ", (selectedRow == OPT_FPU_PIN) ? MENU_CURSOR : " ");
+    printf("%s FPU PIN        : ", (selectedRow == OPT_FPU_PIN) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_fpu_pin_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (EXPERIMENTAL) >]"); break;
@@ -4383,7 +4738,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_ALIGN - 32-byte-align block entries ---
-    printf("%s JIT ALIGN      : ", (selectedRow == OPT_JIT_ALIGN) ? MENU_CURSOR : " ");
+    printf("%s JIT ALIGN      : ", (selectedRow == OPT_JIT_ALIGN) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_align_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (32B LINES)    >]"); break;
@@ -4392,7 +4747,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: IFB_FLUSH - narrow the shop_ifb register bracket ---
-    printf("%s JIT IFB FLUSH  : ", (selectedRow == OPT_IFB_FLUSH) ? MENU_CURSOR : " ");
+    printf("%s JIT IFB FLUSH  : ", (selectedRow == OPT_IFB_FLUSH) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_ifb_flush_preset) {
       case 0: printf("[< OFF (FULL SPILL)  >]"); break;
       case 1: printf("[< ON (SELECTIVE +1%%)>]"); break;
@@ -4401,7 +4756,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_NEWOPS - dynarec 8 opcodes that always fell back ---
-    printf("%s JIT NEW OPS    : ", (selectedRow == OPT_JIT_NEWOPS) ? MENU_CURSOR : " ");
+    printf("%s JIT NEW OPS    : ", (selectedRow == OPT_JIT_NEWOPS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_newops_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (9 OPS JITTED) >]"); break;
@@ -4410,7 +4765,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_TFWD - forward T to its branch instead of reloading it ---
-    printf("%s JIT T-FORWARD  : ", (selectedRow == OPT_JIT_TFWD) ? MENU_CURSOR : " ");
+    printf("%s JIT T-FORWARD  : ", (selectedRow == OPT_JIT_TFWD) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_tfwd_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (NO RELOAD +4%%)>]"); break;
@@ -4419,7 +4774,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_FMOV - Phase B direct float access on the fastmem path ---
-    printf("%s JIT FMOV DIRECT: ", (selectedRow == OPT_JIT_FMOV) ? MENU_CURSOR : " ");
+    printf("%s JIT FMOV DIRECT: ", (selectedRow == OPT_JIT_FMOV) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_fmov_preset) {
       case 0: printf("[< OFF (GPR BOUNCE)  >]"); break;
       case 1: printf("[< ON (LFS/STFS +10%%)>]"); break;
@@ -4428,7 +4783,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_CARRY - dynarec the carry/overflow arithmetic ---
-    printf("%s JIT CARRY OPS  : ", (selectedRow == OPT_JIT_CARRY) ? MENU_CURSOR : " ");
+    printf("%s JIT CARRY OPS  : ", (selectedRow == OPT_JIT_CARRY) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_carry_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (10 OPS JITTED)>]"); break;
@@ -4437,7 +4792,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_MAC - dynarec mac.l / mac.w ---
-    printf("%s JIT MAC OPS    : ", (selectedRow == OPT_JIT_MAC) ? MENU_CURSOR : " ");
+    printf("%s JIT MAC OPS    : ", (selectedRow == OPT_JIT_MAC) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_mac_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (FASTMEM READS)>]"); break;
@@ -4446,7 +4801,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_FSCHG - skip UpdateFPSCR() on the SZ-only fschg ---
-    printf("%s JIT FSCHG FAST : ", (selectedRow == OPT_JIT_FSCHG) ? MENU_CURSOR : " ");
+    printf("%s JIT FSCHG FAST : ", (selectedRow == OPT_JIT_FSCHG) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_fschg_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (SZ-ONLY PATH) >]"); break;
@@ -4455,7 +4810,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_CR0 - conditional exit branches on CR0 directly ---
-    printf("%s JIT CR0 BRANCH : ", (selectedRow == OPT_JIT_CR0) ? MENU_CURSOR : " ");
+    printf("%s JIT CR0 BRANCH : ", (selectedRow == OPT_JIT_CR0) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_cr0_preset) {
       case 0: printf("[< OFF (LEGACY)      >]"); break;
       case 1: printf("[< ON (NO MFCR)      >]"); break;
@@ -4464,7 +4819,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: BLOCKCOPY - bulk block transfers instead of per-word ---
-    printf("%s BLOCK COPY     : ", (selectedRow == OPT_BLOCKCOPY) ? MENU_CURSOR : " ");
+    printf("%s BLOCK COPY     : ", (selectedRow == OPT_BLOCKCOPY) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_blockcopy_preset) {
       case 0: printf("[< OFF (PER-WORD)    >]"); break;
       case 1: printf("[< ON (BULK COPY+2%%)>]"); break;
@@ -4473,7 +4828,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_FSQRT - inline sqrt instead of the libm call ---
-    printf("%s JIT FSQRT      : ", (selectedRow == OPT_JIT_FSQRT) ? MENU_CURSOR : " ");
+    printf("%s JIT FSQRT      : ", (selectedRow == OPT_JIT_FSQRT) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_fsqrt_preset) {
       case 0: printf("[< OFF (LIBM)        >]"); break;
       case 1: printf("[< ON (INLINE NR+4%%?)>]"); break;
@@ -4482,21 +4837,12 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_FIPR - fipr/ftrv summed in double, rounded once ---
-    printf("%s JIT FIPR DP    : ", (selectedRow == OPT_JIT_FIPR) ? MENU_CURSOR : " ");
+    printf("%s JIT FIPR DP    : ", (selectedRow == OPT_JIT_FIPR) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_fipr_preset) {
       case 0: printf("[< OFF (SINGLE)      >]"); break;
       case 1: printf("[< ON (DOUBLE SUM)   >]"); break;
     }
     printf(" fipr/ftrv: round once, like HW");
-    printf("\n");
-
-    // --- Row: DIV32_FIX - matched divide as 64/32 one's complement (decoder.cpp) ---
-    printf("%s JIT DIV32 FIX  : ", (selectedRow == OPT_DIV32_FIX) ? MENU_CURSOR : " ");
-    switch (g_div32_fix_preset) {
-      case 0: printf("[< OFF (32/32)       >]"); break;
-      case 1: printf("[< ON (64/32 EXACT)  >]"); break;
-    }
-    printf(" matched divide: high word kept");
     printf("\n\n");
 
     printOptionsFooter();
@@ -4507,7 +4853,7 @@ bool displayOptionsMenu()
     // Answers "is 2D FRAMEBUFFER (page 1) worth turning on for this game?" —
     // it logs the bit-24 render passes that preset would act on, WITHOUT
     // needing the preset itself to be on. Nothing in the log = it can't help.
-    printf("%s DBG FB2D LOG   : ", (selectedRow == OPT_DEBUG_FB2D) ? MENU_CURSOR : " ");
+    printf("%s DBG FB2D LOG   : ", (selectedRow == OPT_DEBUG_FB2D) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_debug_fb2d) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (LOG PASSES)   >]"); break;
@@ -4515,7 +4861,7 @@ bool displayOptionsMenu()
     printf(" 2D FRAMEBUFFER candidate -> log");
     printf("\n");
 
-    printf("%s DEBUG MESSAGE  : ", (selectedRow == OPT_DEBUG_MESSAGE) ? MENU_CURSOR : " ");
+    printf("%s DEBUG MESSAGE  : ", (selectedRow == OPT_DEBUG_MESSAGE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_debug_message) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (VERBOSE)      >]"); break;
@@ -4523,7 +4869,7 @@ bool displayOptionsMenu()
     printf(" renderer trace ([PATH], [FB]...)");
     printf("\n");
 
-    printf("%s DEBUG LOOP     : ", (selectedRow == OPT_DEBUG_LOOP) ? MENU_CURSOR : " ");
+    printf("%s DEBUG LOOP     : ", (selectedRow == OPT_DEBUG_LOOP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_debug_loop) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (VERY SLOW)    >]"); break;
@@ -4531,7 +4877,7 @@ bool displayOptionsMenu()
     printf(" per-loop CPU/GDROM/IO trace");
     printf("\n");
 
-    printf("%s DEBUG GDROM    : ", (selectedRow == OPT_DEBUG_GDROM) ? MENU_CURSOR : " ");
+    printf("%s DEBUG GDROM    : ", (selectedRow == OPT_DEBUG_GDROM) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_debug_gdrom) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (SPI CMDS)     >]"); break;
@@ -4540,7 +4886,7 @@ bool displayOptionsMenu()
     printf("\n\n");
 
     // --- Row: IFB_PROBE - count interpreter fallbacks per opcode ---
-    printf("%s JIT IFB PROBE  : ", (selectedRow == OPT_IFB_PROBE) ? MENU_CURSOR : " ");
+    printf("%s JIT IFB PROBE  : ", (selectedRow == OPT_IFB_PROBE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_ifb_probe_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (LOGS [IFB])   >]"); break;
@@ -4549,7 +4895,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_HOTBLOCKS - per-block execution counts + codegen dump ---
-    printf("%s JIT HOTBLOCKS  : ", (selectedRow == OPT_JIT_HOTBLOCKS) ? MENU_CURSOR : " ");
+    printf("%s JIT HOTBLOCKS  : ", (selectedRow == OPT_JIT_HOTBLOCKS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_hotblocks_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (LOGS [HOT])   >]"); break;
@@ -4558,7 +4904,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: JIT_CCALLS - census of remaining C call-outs ---
-    printf("%s JIT CCALL      : ", (selectedRow == OPT_JIT_CCALLS) ? MENU_CURSOR : " ");
+    printf("%s JIT CCALL      : ", (selectedRow == OPT_JIT_CCALLS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_jit_ccalls_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (LOGS [CC])    >]"); break;
@@ -4567,7 +4913,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: TA_PROFILE - measure the TA decoder's share of wall time ---
-    printf("%s TA PROFILE     : ", (selectedRow == OPT_TA_PROFILE) ? MENU_CURSOR : " ");
+    printf("%s TA PROFILE     : ", (selectedRow == OPT_TA_PROFILE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_ta_profile_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (STATS ta:)    >]"); break;
@@ -4576,7 +4922,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: STRIP DEDUP - per-strip render census (+ a dead skip mode) ---
-    printf("%s STRIP DEDUP    : ", (selectedRow == OPT_STRIP_DEDUP) ? MENU_CURSOR : " ");
+    printf("%s STRIP DEDUP    : ", (selectedRow == OPT_STRIP_DEDUP) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_strip_dedup_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< CENSUS (LOG ONLY) >]"); break;
@@ -4586,7 +4932,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: Audio sink counters (wii/wii_audio.cpp) ---
-    printf("%s AUDIO STATS    : ", (selectedRow == OPT_AUDIO_STATS) ? MENU_CURSOR : " ");
+    printf("%s AUDIO STATS    : ", (selectedRow == OPT_AUDIO_STATS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_audio_stats_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (1 LINE/SEC)   >]"); break;
@@ -4595,7 +4941,7 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: FRAME_PROF - per-frame p50/p95/p99 + the tail breakdown ---
-    printf("%s FRAME PROF     : ", (selectedRow == OPT_FRAME_PROF) ? MENU_CURSOR : " ");
+    printf("%s FRAME PROF     : ", (selectedRow == OPT_FRAME_PROF) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_frame_prof_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (LOGS [FPROF]) >]"); break;
@@ -4605,19 +4951,205 @@ bool displayOptionsMenu()
     printf("\n");
 
     // --- Row: DISC_CENSUS - GD-ROM read shape, and whether bulk fires ---
-    printf("%s DISC CENSUS    : ", (selectedRow == OPT_DISC_CENSUS) ? MENU_CURSOR : " ");
+    printf("%s DISC CENSUS    : ", (selectedRow == OPT_DISC_CENSUS) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_disc_census_preset) {
       case 0: printf("[< OFF               >]"); break;
       case 1: printf("[< ON (LOGS [DISC])  >]"); break;
     }
     printf(" sectors/call + bulk hit rate");
     printf("\n");
+
+    // --- Row: SCENE_LOG - what each render pass actually draws ([SCN]/[SIG]) ---
+    printf("%s SCENE LOG      : ", (selectedRow == OPT_SCENE_LOG) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_scene_log_preset) {
+      case 0: printf("[< OFF               >]"); break;
+      case 1: printf("[< ON (LOGS [SCN])   >]"); break;
+    }
+    printf(" per-strip dump: what is drawn");
     printf("\n");
-    printf("                  (logs are written to /ndclog.txt on the card)");
+    printf("\n");
+    printf(MENU_PLAIN "                  (logs are written to /ndclog.txt on the card)");
     printf("\n\n");
 
     printOptionsFooter();
     } // end page 7
+
+    // Page 8 - FIXES: every *_FIX preset in one place (moved from pages 0-6).
+    if (optionsPage == 8) {
+    // --- Row: TEX CLAMP FIX - per-polygon wrap mode on cached textures ---
+    printf("%s TEX CLAMP FIX  : ", (selectedRow == OPT_TEX_CLAMP_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_tex_clamp_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (PER POLYGON)  >]"); break;
+    }
+    printf(" fix streaked/stretched textures");
+    printf("\n");
+
+    // --- Row: Twiddled YUV422 texture decode fix ---
+    printf("%s YUV TWIDDLE FIX: ", (selectedRow == OPT_YUV_TWIDDLE_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_yuv_twiddle_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (CORRECT)      >]"); break;
+    }
+    printf(" green YUV art (VF3tb FIRST MATCH)");
+    printf("\n");
+
+    // --- Row: TLUT FIX - CI4/CI8 palettes from a per-render copy, not a ring ---
+    printf("%s TLUT FIX       : ", (selectedRow == OPT_TLUT_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_tlut_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (DEFAULT)      >]"); break;
+    }
+    printf(" fixes CI4/CI8 color flicker");
+    printf("\n");
+
+    // --- Row: DECAL FIX - TSP Decal (ShadInstr 0) ignores the vertex colour ---
+    printf("%s DECAL FIX      : ", (selectedRow == OPT_DECAL_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_decal_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (DEFAULT)      >]"); break;
+    }
+    printf(" black world textures (SoF)");
+    printf("\n");
+
+    // --- Row: TA ARENA FIX - bounded TA arenas + mid-strip render carry (#16) ---
+    printf("%s TA ARENA FIX   : ", (selectedRow == OPT_TA_ARENA_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_ta_arena_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (DEFAULT)      >]"); break;
+    }
+    printf(" mad vertices + FIFO error");
+    printf("\n");
+
+    // --- Row: TA CTX FIX - render only the finished list, not the next one's head ---
+    printf("%s TA CTX FIX     : ", (selectedRow == OPT_TA_CTX_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_ta_ctx_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (DEFAULT)      >]"); break;
+    }
+    printf(" geometry flicker (Magforce)");
+    printf("\n");
+
+    // --- Row: VBL FB FIX - no VRAM framebuffer blit in a vblank that had a 3D frame ---
+    printf("%s VBLANK FB FIX  : ", (selectedRow == OPT_VBL_FB_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_vbl_fb_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (DEFAULT)      >]"); break;
+    }
+    printf(" 3D/VRAM flicker (Toy Racer)");
+    printf("\n");
+
+    // --- Row: CDDA_PAUSE_FIX - CD audio pause keeps its position (gdromv3.cpp) ---
+    printf("%s CDDA PAUSE FIX : ", (selectedRow == OPT_CDDA_PAUSE_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_cdda_pause_fix_preset) {
+      case 0: printf("[< OFF (TO FAD 150)  >]"); break;
+      case 1: printf("[< ON (KEEP POS)     >]"); break;
+    }
+    printf(" music resumes after a pause");
+    printf("\n");
+
+    // --- Row: CDDA_STATE_FIX - Flycast CD-DA play/pause/end/read rules (gdromv3.cpp) ---
+    printf("%s CDDA STATE FIX : ", (selectedRow == OPT_CDDA_STATE_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_cdda_state_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (FLYCAST)      >]"); break;
+    }
+    printf(" play/pause/end/read rules");
+    printf("\n");
+
+    // --- Row: ARM7_RESET_FIX - ARM7 reset enters SVC, clears the FIQ latch (arm7.cpp) ---
+    printf("%s ARM7 RESET FIX : ", (selectedRow == OPT_ARM7_RESET_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_arm7_reset_fix_preset) {
+      case 0: printf("[< OFF (SYSTEM MODE) >]"); break;
+      case 1: printf("[< ON (SVC + LATCH)  >]"); break;
+    }
+    printf(" sound CPU reset like real HW");
+    printf("\n");
+
+    // --- Row: CDI_HDR_FIX - V2/V3 DiscJuggler header offset (cdi.cpp) ---
+    printf("%s CDI HEADER FIX : ", (selectedRow == OPT_CDI_HDR_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_cdi_hdr_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (CDIRIP RULE)  >]"); break;
+    }
+    printf(" V2/V3 .cdi images load");
+    printf("\n");
+
+    // --- Row: INTERP_FIX - SH4 interpreter div1/addv/subv/mul.l/mac (sh4_cpu.cpp) ---
+    printf("%s SH4 INTERP FIX : ", (selectedRow == OPT_INTERP_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_interp_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (MANUAL OPS)   >]"); break;
+    }
+    printf(" div1/addv/subv/mul.l/mac exact");
+    printf("\n");
+
+    // --- Row: GDROM_STAT_FIX - REQ_STAT / GET_SCD position reports (gdromv3.cpp) ---
+    printf("%s GDROM STAT FIX : ", (selectedRow == OPT_GDROM_STAT_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_gdrom_stat_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (FAD+TRACK)    >]"); break;
+    }
+    printf(" CD position/subcode reports");
+    printf("\n");
+
+    // --- Row: GDROM_HANG_FIX - rare drive commands abort instead of die() (gdromv3.cpp) ---
+    printf("%s GDROM HANG FIX : ", (selectedRow == OPT_GDROM_HANG_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_gdrom_hang_fix_preset) {
+      case 0: printf("[< OFF (DIE/VERIFY)  >]"); break;
+      case 1: printf("[< ON (ABORT/CLAMP)  >]"); break;
+    }
+    printf(" bad drive cmds no longer hang");
+    printf("\n");
+
+    // --- Row: TOC_FIX - TOC ADR / lead-out / GDI track 2 + sessions (ImgReader) ---
+    printf("%s GDROM TOC FIX  : ", (selectedRow == OPT_TOC_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_toc_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (ADR1+LEADOUT) >]"); break;
+    }
+    printf(" TOC: ADR, lead-out, GDI track 2");
+    printf("\n");
+
+    // --- Row: SPG_FIX - field bit / HBlank IRQ modes / VBLANK_INT reset (SPG.cpp) ---
+    printf("%s SPG TIMING FIX : ", (selectedRow == OPT_SPG_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_spg_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (FLYCAST)      >]"); break;
+    }
+    printf(" field bit, HBlank IRQ modes");
+    printf("\n");
+
+    // --- Row: DMA_FIX - ch2/PVR/Sort/AICA-G2 DMA correctness fixes ---
+    printf("%s DMA FIX        : ", (selectedRow == OPT_DMA_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_dma_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< ON (DEFAULT)      >]"); break;
+    }
+    printf(" ch2/PVR/Sort/AICA DMA fixes");
+    printf("\n");
+
+    // --- Row: MMUCR_FIX - MMU control register at its real bits (ccn.h) ---
+    printf("%s MMUCR FIX      : ", (selectedRow == OPT_MMUCR_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_mmucr_fix_preset) {
+      case 0: printf("[< OFF (LEGACY)      >]"); break;
+      case 1: printf("[< BITS (AT/TI/URC)  >]"); break;
+      case 2: printf("[< FULL (PS3 TESTED) >]"); break;
+    }
+    printf(" Rez/Ikaruga/Border Down boot");
+    printf("\n");
+
+    // --- Row: DIV32_FIX - matched divide as 64/32 one's complement (decoder.cpp) ---
+    printf("%s JIT DIV32 FIX  : ", (selectedRow == OPT_DIV32_FIX) ? MENU_CURSOR : MENU_NOCURSOR);
+    switch (g_div32_fix_preset) {
+      case 0: printf("[< OFF (32/32)       >]"); break;
+      case 1: printf("[< ON (64/32 EXACT)  >]"); break;
+    }
+    printf(" matched divide: high word kept");
+    printf("\n\n");
+
+    printOptionsFooter();
+    } // end page 8
 
 
 
@@ -4699,9 +5231,11 @@ bool displayOptionsMenu()
         case OPT_YUV_STRIDE: g_yuv_stride_preset = (g_yuv_stride_preset + 3) % 4; break;
         case OPT_YUV_TWIDDLE_FIX: g_yuv_twiddle_fix_preset = (g_yuv_twiddle_fix_preset + 1) % 2; break;
         case OPT_FIXED_DEPTH: g_fixed_depth_preset   = (g_fixed_depth_preset     + 2) % 3; break;
+        case OPT_FAR_CLAMP:   g_far_clamp_preset     = (g_far_clamp_preset       + 1) % 2; break;
         case OPT_LEGACY_DEPTH: g_legacy_depth_preset = (g_legacy_depth_preset    + 1) % 2; break;
         case OPT_DEPTH_CLIP: g_depth_clip_preset     = (g_depth_clip_preset      + 2) % 3; break;
         case OPT_ASYNC_RENDER: g_async_render_preset = (g_async_render_preset    + 1) % 2; break;
+        case OPT_VBL_FLIP_FIX: g_vbl_flip_fix_preset = (g_vbl_flip_fix_preset    + 1) % 2; break;
         case OPT_TMEM_CACHE: g_tmem_cache_preset     = (g_tmem_cache_preset      + 1) % 2; break;
         case OPT_BG_POLY:    g_bg_poly_preset        = (g_bg_poly_preset         + 1) % 2; break;
         case OPT_X_SCALER:   g_x_scaler_preset       = (g_x_scaler_preset        + 1) % 2; break;
@@ -4728,6 +5262,7 @@ bool displayOptionsMenu()
         case OPT_ARM7_STR_ALIGN: g_arm7_str_align_preset  = (g_arm7_str_align_preset  + 1) % 2; break;
         case OPT_ARM7_RESET_FIX: g_arm7_reset_fix_preset  = (g_arm7_reset_fix_preset  + 1) % 2; break;
         case OPT_AICA_RACE:      g_aica_race_preset       = (g_aica_race_preset       + 1) % 2; break;
+        case OPT_AICA_DMA_READ:  g_aica_dma_read_preset   = (g_aica_dma_read_preset   + 1) % 2; break;
         case OPT_AICA_CA_CLAMP:  g_aica_ca_clamp_preset   = (g_aica_ca_clamp_preset   + 1) % 2; break;
         case OPT_AICA_SA_FIX: g_aica_sa_fix_preset = (g_aica_sa_fix_preset + 1) % 2; break;
         case OPT_AICA_LPF: g_aica_lpf_preset = (g_aica_lpf_preset + 1) % 2; break;
@@ -4749,8 +5284,10 @@ bool displayOptionsMenu()
         case OPT_FOG_INDEX:      g_fog_index_preset       = (g_fog_index_preset       + 1) % 2; break;
         case OPT_RTC_HOST:       g_rtc_host_preset        = (g_rtc_host_preset        + 1) % 2; break;
         case OPT_IDLE_KAMUI:     g_idle_kamui_preset      = (g_idle_kamui_preset      + 1) % 2; break;
+        case OPT_IDLE_HOOK:      g_idle_hook_preset       = (g_idle_hook_preset       + 1) % 2; break;
         case OPT_IDLE_SHINOBI:   g_idle_shinobi_preset    = (g_idle_shinobi_preset    + 1) % 2; break;
         case OPT_IDLE_X3:        g_idle_x3_preset         = (g_idle_x3_preset         + 1) % 2; break;
+        case OPT_MMIO64_FIX:     g_mmio64_fix_preset      = (g_mmio64_fix_preset      + 1) % 2; break;
         case OPT_FLASH_CHIP:     g_flash_chip_preset      = (g_flash_chip_preset      + 1) % 2; break;
         case OPT_FLASH_SAVE:     g_flash_save_preset      = (g_flash_save_preset      + 1) % 2; break;
         case OPT_GDROM_DELAY:    g_gdrom_delay = (g_gdrom_delay == 0)    ? 14400 :
@@ -4786,10 +5323,19 @@ bool displayOptionsMenu()
         case OPT_MUTE_PCM16:     g_mute_pcm16_preset      = (g_mute_pcm16_preset      + 1) % 2; break;
         case OPT_AICA_FAST:      g_aica_fast_preset       = (g_aica_fast_preset       + 1) % 2; break;
         case OPT_ADPCM_LOOP:     g_adpcm_loop_preset      = (g_adpcm_loop_preset      + 1) % 2; break;
+        case OPT_AICA_REL_CULL:  g_aica_rel_cull_preset   = (g_aica_rel_cull_preset   + 3) % 4; break;
+        case OPT_SOUND_CLOCK:    g_sound_clock_preset     = (g_sound_clock_preset     + 1) % 2; break;
+        case OPT_CDDA_CLOCK:     g_cdda_clock_preset      = (g_cdda_clock_preset      + 1) % 2; break;
         case OPT_HUD_PASS:       g_hud_pass_preset        = (g_hud_pass_preset        + 2) % 3; break;
         case OPT_SUBPASS_ZCLEAR: g_subpass_zclear_preset  = (g_subpass_zclear_preset  + 1) % 2; break;
         case OPT_SCHED:          g_sched_preset           = (g_sched_preset           + 1) % 2; break;
         case OPT_TEX_WRAP_GUARD: g_tex_wrap_guard_preset  = (g_tex_wrap_guard_preset  + 1) % 2; break;
+        case OPT_TLUT_FIX:       g_tlut_fix_preset        = (g_tlut_fix_preset        + 1) % 2; break;
+        case OPT_PAL_STRIDE_FIX: g_pal_stride_fix_preset  = (g_pal_stride_fix_preset  + 1) % 2; break;
+        case OPT_DECAL_FIX:      g_decal_fix_preset       = (g_decal_fix_preset       + 1) % 2; break;
+        case OPT_TA_ARENA_FIX:   g_ta_arena_fix_preset    = (g_ta_arena_fix_preset    + 1) % 2; break;
+        case OPT_TA_CTX_FIX:     g_ta_ctx_fix_preset      = (g_ta_ctx_fix_preset      + 1) % 2; break;
+        case OPT_VBL_FB_FIX:     g_vbl_fb_fix_preset      = (g_vbl_fb_fix_preset      + 1) % 2; break;
         case OPT_TEX_CLAMP_FIX:  g_tex_clamp_fix_preset   = (g_tex_clamp_fix_preset   + 1) % 2; break;
         case OPT_STRIP_DEDUP:    g_strip_dedup_preset     = (g_strip_dedup_preset     + 2) % 3; break;
         case OPT_DINO_CRISIS_INVENTORY_HACK: g_dino_crisis_inventory_hack_preset = (g_dino_crisis_inventory_hack_preset + 1) % 2; break;
@@ -4810,6 +5356,7 @@ bool displayOptionsMenu()
         case OPT_AUDIO_STATS:    g_audio_stats_preset    = (g_audio_stats_preset    + 1) % 2; break;
         case OPT_FRAME_PROF:     g_frame_prof_preset     = (g_frame_prof_preset     + 2) % 3; break;
         case OPT_DISC_CENSUS:    g_disc_census_preset    = (g_disc_census_preset    + 1) % 2; break;
+        case OPT_SCENE_LOG:      g_scene_log_preset      = (g_scene_log_preset      + 1) % 2; break;
         default: break;
       }
     }
@@ -4857,9 +5404,11 @@ bool displayOptionsMenu()
         case OPT_YUV_STRIDE: g_yuv_stride_preset = (g_yuv_stride_preset + 1) % 4; break;
         case OPT_YUV_TWIDDLE_FIX: g_yuv_twiddle_fix_preset = (g_yuv_twiddle_fix_preset + 1) % 2; break;
         case OPT_FIXED_DEPTH: g_fixed_depth_preset   = (g_fixed_depth_preset     + 1) % 3; break;
+        case OPT_FAR_CLAMP:   g_far_clamp_preset     = (g_far_clamp_preset       + 1) % 2; break;
         case OPT_LEGACY_DEPTH: g_legacy_depth_preset = (g_legacy_depth_preset    + 1) % 2; break;
         case OPT_DEPTH_CLIP: g_depth_clip_preset     = (g_depth_clip_preset      + 1) % 3; break;
         case OPT_ASYNC_RENDER: g_async_render_preset = (g_async_render_preset    + 1) % 2; break;
+        case OPT_VBL_FLIP_FIX: g_vbl_flip_fix_preset = (g_vbl_flip_fix_preset    + 1) % 2; break;
         case OPT_TMEM_CACHE: g_tmem_cache_preset     = (g_tmem_cache_preset      + 1) % 2; break;
         case OPT_BG_POLY:    g_bg_poly_preset        = (g_bg_poly_preset         + 1) % 2; break;
         case OPT_X_SCALER:   g_x_scaler_preset       = (g_x_scaler_preset        + 1) % 2; break;
@@ -4886,6 +5435,7 @@ bool displayOptionsMenu()
         case OPT_ARM7_STR_ALIGN: g_arm7_str_align_preset  = (g_arm7_str_align_preset  + 1) % 2; break;
         case OPT_ARM7_RESET_FIX: g_arm7_reset_fix_preset  = (g_arm7_reset_fix_preset  + 1) % 2; break;
         case OPT_AICA_RACE:      g_aica_race_preset       = (g_aica_race_preset       + 1) % 2; break;
+        case OPT_AICA_DMA_READ:  g_aica_dma_read_preset   = (g_aica_dma_read_preset   + 1) % 2; break;
         case OPT_AICA_CA_CLAMP:  g_aica_ca_clamp_preset   = (g_aica_ca_clamp_preset   + 1) % 2; break;
         case OPT_AICA_SA_FIX: g_aica_sa_fix_preset = (g_aica_sa_fix_preset + 1) % 2; break;
         case OPT_AICA_LPF: g_aica_lpf_preset = (g_aica_lpf_preset + 1) % 2; break;
@@ -4907,8 +5457,10 @@ bool displayOptionsMenu()
         case OPT_FOG_INDEX:      g_fog_index_preset       = (g_fog_index_preset       + 1) % 2; break;
         case OPT_RTC_HOST:       g_rtc_host_preset        = (g_rtc_host_preset        + 1) % 2; break;
         case OPT_IDLE_KAMUI:     g_idle_kamui_preset      = (g_idle_kamui_preset      + 1) % 2; break;
+        case OPT_IDLE_HOOK:      g_idle_hook_preset       = (g_idle_hook_preset       + 1) % 2; break;
         case OPT_IDLE_SHINOBI:   g_idle_shinobi_preset    = (g_idle_shinobi_preset    + 1) % 2; break;
         case OPT_IDLE_X3:        g_idle_x3_preset         = (g_idle_x3_preset         + 1) % 2; break;
+        case OPT_MMIO64_FIX:     g_mmio64_fix_preset      = (g_mmio64_fix_preset      + 1) % 2; break;
         case OPT_FLASH_CHIP:     g_flash_chip_preset      = (g_flash_chip_preset      + 1) % 2; break;
         case OPT_FLASH_SAVE:     g_flash_save_preset      = (g_flash_save_preset      + 1) % 2; break;
         case OPT_GDROM_DELAY:    g_gdrom_delay = (g_gdrom_delay == 0)    ? 1800  :
@@ -4944,10 +5496,19 @@ bool displayOptionsMenu()
         case OPT_MUTE_PCM16:     g_mute_pcm16_preset      = (g_mute_pcm16_preset      + 1) % 2; break;
         case OPT_AICA_FAST:      g_aica_fast_preset       = (g_aica_fast_preset       + 1) % 2; break;
         case OPT_ADPCM_LOOP:     g_adpcm_loop_preset      = (g_adpcm_loop_preset      + 1) % 2; break;
+        case OPT_AICA_REL_CULL:  g_aica_rel_cull_preset   = (g_aica_rel_cull_preset   + 1) % 4; break;
+        case OPT_SOUND_CLOCK:    g_sound_clock_preset     = (g_sound_clock_preset     + 1) % 2; break;
+        case OPT_CDDA_CLOCK:     g_cdda_clock_preset      = (g_cdda_clock_preset      + 1) % 2; break;
         case OPT_HUD_PASS:       g_hud_pass_preset        = (g_hud_pass_preset        + 1) % 3; break;
         case OPT_SUBPASS_ZCLEAR: g_subpass_zclear_preset  = (g_subpass_zclear_preset  + 1) % 2; break;
         case OPT_SCHED:          g_sched_preset           = (g_sched_preset           + 1) % 2; break;
         case OPT_TEX_WRAP_GUARD: g_tex_wrap_guard_preset  = (g_tex_wrap_guard_preset  + 1) % 2; break;
+        case OPT_TLUT_FIX:       g_tlut_fix_preset        = (g_tlut_fix_preset        + 1) % 2; break;
+        case OPT_PAL_STRIDE_FIX: g_pal_stride_fix_preset  = (g_pal_stride_fix_preset  + 1) % 2; break;
+        case OPT_DECAL_FIX:      g_decal_fix_preset       = (g_decal_fix_preset       + 1) % 2; break;
+        case OPT_TA_ARENA_FIX:   g_ta_arena_fix_preset    = (g_ta_arena_fix_preset    + 1) % 2; break;
+        case OPT_TA_CTX_FIX:     g_ta_ctx_fix_preset      = (g_ta_ctx_fix_preset      + 1) % 2; break;
+        case OPT_VBL_FB_FIX:     g_vbl_fb_fix_preset      = (g_vbl_fb_fix_preset      + 1) % 2; break;
         case OPT_TEX_CLAMP_FIX:  g_tex_clamp_fix_preset   = (g_tex_clamp_fix_preset   + 1) % 2; break;
         case OPT_STRIP_DEDUP:    g_strip_dedup_preset     = (g_strip_dedup_preset     + 1) % 3; break;
         case OPT_DINO_CRISIS_INVENTORY_HACK: g_dino_crisis_inventory_hack_preset = (g_dino_crisis_inventory_hack_preset + 1) % 2; break;
@@ -4968,6 +5529,7 @@ bool displayOptionsMenu()
         case OPT_AUDIO_STATS:    g_audio_stats_preset    = (g_audio_stats_preset    + 1) % 2; break;
         case OPT_FRAME_PROF:     g_frame_prof_preset     = (g_frame_prof_preset     + 1) % 3; break;
         case OPT_DISC_CENSUS:    g_disc_census_preset    = (g_disc_census_preset    + 1) % 2; break;
+        case OPT_SCENE_LOG:      g_scene_log_preset      = (g_scene_log_preset      + 1) % 2; break;
         default: break;
       }
     }
@@ -4979,11 +5541,13 @@ bool displayOptionsMenu()
     else if ((pressed & (WPAD_BUTTON_1 | WPAD_BUTTON_MINUS)) || classicPrevPage)
     {
       optionsPage = (optionsPage - 1 + OPT_PAGE_COUNT) % OPT_PAGE_COUNT;
+      g_options_resume_page = optionsPage;
       selectedRow = OPT_LAUNCH;
     }
     else if ((pressed & (WPAD_BUTTON_2 | WPAD_BUTTON_PLUS)) || classicNextPage)
     {
       optionsPage = (optionsPage + 1) % OPT_PAGE_COUNT;
+      g_options_resume_page = optionsPage;
       selectedRow = OPT_LAUNCH;
     }
     else if (pressed & WPAD_BUTTON_B)
@@ -5190,7 +5754,7 @@ bool displayControlsMenu()
     // --- Row 0: Launch ---
     printf("%s LAUNCH GAME      (" MENU_BTN_A("A") ": Launch | "
            MENU_BTN_B("B") ": Back)\n",
-           (selectedRow == CTRL_LAUNCH) ? MENU_CURSOR : " ");
+           (selectedRow == CTRL_LAUNCH) ? MENU_CURSOR : MENU_NOCURSOR);
 
     // --- Row 1: Game name (display only) ---
     {
@@ -5207,11 +5771,11 @@ bool displayControlsMenu()
       int row = CTRL_PLAYER1 + p;
       const char *label = ctrl_player_mode_label(g_player_mode[p]);
       printf("%s PLAYER %d        : [< %-20s >]\n",
-             (selectedRow == row) ? MENU_CURSOR : " ", p + 1, label);
+             (selectedRow == row) ? MENU_CURSOR : MENU_NOCURSOR, p + 1, label);
     }
 
     // --- Row 6: Controller ---
-    printf("%s CONTROLLER      : ", (selectedRow == CTRL_TYPE) ? MENU_CURSOR : " ");
+    printf("%s CONTROLLER      : ", (selectedRow == CTRL_TYPE) ? MENU_CURSOR : MENU_NOCURSOR);
     switch (g_controller_type) {
       case 0: printf("[< STANDARD          >]"); break;
       case 1: printf("[< LIGHT GUN         >]"); break;
@@ -5230,7 +5794,7 @@ bool displayControlsMenu()
 
     // --- Row 7: Special controller layout ---
     printf("%s SPECIAL LAYOUT  : [< %-20s >]",
-           (selectedRow == CTRL_SPECIAL_LAYOUT) ? MENU_CURSOR : " ",
+           (selectedRow == CTRL_SPECIAL_LAYOUT) ? MENU_CURSOR : MENU_NOCURSOR,
            kSpecialLayoutNames[g_special_layout_preset]);
     // USER CFG falls back to the normal mapping when user_controls.cfg was
     // never found, which from the player's seat looks exactly like "the file
@@ -5240,21 +5804,23 @@ bool displayControlsMenu()
     if (g_special_layout_preset == SPECIAL_LAYOUT_USER_CFG)
         printf("%s", user_controls_loaded() ? " (user_controls.cfg LOADED)"
                                             : " (user_controls.cfg NOT FOUND)");
+    else if (g_special_layout_preset == SPECIAL_LAYOUT_WIIMOTE_ANALOG)
+        printf(" (D-pad = stick)"); // lone sideways Wiimote only; row stays < 77 chars
     printf("\n");
 
     // --- Row 8: Wii U GamePad status (display only) ---
-    printf("    WII U GAMEPAD    : %s\n",
+    printf(MENU_PLAIN "    WII U GAMEPAD    : %s\n",
            WiiDRC_Inited() ? "[DETECTED]     (drives Player 1)" : "[NOT DETECTED]");
 
     // --- Row 9: Sixaxis/DualShock3 (USB) status (display only) ---
     {
       int ssCount = SS_ConnectedCount();
       if (!SS_IsEnabled())
-        printf("    SIXAXIS/DS3 (USB): [OFF]  (hold GameCube B at boot)\n");
+        printf(MENU_PLAIN "    SIXAXIS/DS3 (USB): [OFF]  (hold GameCube B at boot)\n");
       else if (ssCount > 0)
-        printf("    SIXAXIS/DS3 (USB): [DETECTED x%d] (drives matching port)\n", ssCount);
+        printf(MENU_PLAIN "    SIXAXIS/DS3 (USB): [DETECTED x%d] (drives matching port)\n", ssCount);
       else
-        printf("    SIXAXIS/DS3 (USB): [NOT DETECTED]\n");
+        printf(MENU_PLAIN "    SIXAXIS/DS3 (USB): [NOT DETECTED]\n");
     }
 
     WPAD_ScanPads();
@@ -5345,7 +5911,8 @@ static void printFileBrowserFooter(int page, int totalPages)
   CON_GetMetrics(&cols, &rows);
   printf("\033[%d;1H", rows - FILE_BROWSER_FOOTER_LINES + 1);
 
-  printf("--- Page %02d/%02d ---\n\n", page + 1, totalPages);
+  printf("--- Page %02d/%02d ---  " MENU_BTN("(-)") ": Prev page | "
+         MENU_BTN("(+)") ": Next page\n\n", page + 1, totalPages);
   printf("Console detected : %s\n", g_is_wiiu ? "Wii U" : "Wii");
   printf("Contact : xalegamingchannel@gmail.com\n");
   printf("HELP ME ON THE COMPATIBILITY LIST !!\n");
@@ -5367,7 +5934,7 @@ int displayMenuAndSelectFile()
   while (true)
   {
     printf("\033[2J\033[H");
-    printf("\nNullDC4Wii - alpha 0.800   ");
+    printf("\nNullDC4Wii - alpha 0.805   ");
     printf("Current directory: %s\n", currentPath);
 
     printf("Select a game file: (GDI/CDI/BIN/CUE works)\n\n");
@@ -5380,7 +5947,7 @@ int displayMenuAndSelectFile()
     if (endIndex > fileCount) endIndex = fileCount;
 
     for (int i = startIndex; i < endIndex; i++)
-      printf(i == selectedIndex ? MENU_CURSOR " %s\n" : "  %s\n", fileList[i].name);
+      printf(i == selectedIndex ? MENU_CURSOR " %s\n" MENU_PLAIN : "  %s\n", fileList[i].name);
 
     printFileBrowserFooter(currentPage, totalPages);
 
@@ -5400,6 +5967,12 @@ int displayMenuAndSelectFile()
     if (gcPressed & PAD_BUTTON_B)     pressed |= WPAD_BUTTON_B;
     if (gcPressed & PAD_BUTTON_Y)     pressed |= WPAD_BUTTON_1;
     if (gcPressed & PAD_BUTTON_X)     pressed |= WPAD_BUTTON_2;
+
+    // (-)+(+) held together = exit; (-)/(+) alone = previous/next page, so the
+    // page keys must stand down while both are down.
+    u32 heldAll = WPAD_ButtonsHeld(0);
+    heldAll |= CLASSIC_ToWPAD(heldAll) | DRC_ButtonsHeldWPAD() | SS_ButtonsHeldWPAD();
+    bool exitCombo = (heldAll & WPAD_BUTTON_PLUS) && (heldAll & WPAD_BUTTON_MINUS);
 
     if (pressed & WPAD_BUTTON_1)
       return -2; // Boot to BIOS
@@ -5457,16 +6030,18 @@ int displayMenuAndSelectFile()
         if (selectedIndex >= endIndex) currentPage++;
       }
     }
-    else if (pressed & WPAD_BUTTON_LEFT)
+    else if ((pressed & (WPAD_BUTTON_LEFT | WPAD_BUTTON_MINUS)) && !exitCombo)
     {
+      // LEFT and (-) both go to the previous page
       if (currentPage > 0)
       {
         currentPage--;
         selectedIndex = currentPage * ITEMS_PER_PAGE;
       }
     }
-    else if (pressed & WPAD_BUTTON_RIGHT)
+    else if ((pressed & (WPAD_BUTTON_RIGHT | WPAD_BUTTON_PLUS)) && !exitCombo)
     {
+      // RIGHT and (+) both go to the next page
       if (currentPage < totalPages - 1)
       {
         currentPage++;
@@ -5506,10 +6081,7 @@ int displayMenuAndSelectFile()
         currentPage = 0;
       }
     }
-    else if (((WPAD_ButtonsHeld(0) | CLASSIC_ToWPAD(WPAD_ButtonsHeld(0))
-               | DRC_ButtonsHeldWPAD() | SS_ButtonsHeldWPAD()) & WPAD_BUTTON_PLUS) &&
-             ((WPAD_ButtonsHeld(0) | CLASSIC_ToWPAD(WPAD_ButtonsHeld(0))
-               | DRC_ButtonsHeldWPAD() | SS_ButtonsHeldWPAD()) & WPAD_BUTTON_MINUS))
+    else if (exitCombo)
     {
       return -1; // Exit
     }
@@ -5643,6 +6215,25 @@ int main(int argc, wchar *argv[])
   // ---------------------------------------------------------------------------
   {
     bool launchGame = false;
+    bool fromArgs   = false;
+
+    // Started by a launcher front-end (-game <disc> [-preset <name>]): the
+    // choice is already made, so skip the browser and both menus. The preset
+    // goes through the same game_presets.cfg sections as a browser pick; the
+    // controls menu's one side effect (player modes follow the player count)
+    // is done by hand. Anything that stops us -- bad path, B on the WinCE
+    // warning -- falls through to the browser below.
+    if (g_arg_game[0] && resolveArgGame())
+    {
+      strcpy(selectedFilePath, g_arg_game);   // both are char[512]
+      game_presets_apply_named(selectedFilePath, g_arg_preset);
+      ctrl_sync_player_mode_from_count();
+
+      if (g_wince_preset && !displayWinCEWarning())
+        selectedFilePath[0] = '\0';
+      else
+        launchGame = fromArgs = true;
+    }
 
     while (!launchGame)
     {
@@ -5669,15 +6260,24 @@ int main(int argc, wchar *argv[])
         // sees the recommended values and can still tweak them manually.
         game_presets_apply(selectedFilePath);
 
-        if (!displayOptionsMenu())
-          continue; // B pressed — back to file list
+        // Options -> (WinCE warning) -> Controls. B on the controls menu goes
+        // back to the options menu (on the page it was left on); B on the
+        // options menu or the WinCE warning goes back to the file list.
+        g_options_resume_page = 0;
+        bool backToFileList = false;
+        while (true)
+        {
+          if (!displayOptionsMenu()) { backToFileList = true; break; }
 
-        if (g_wince_preset && !displayWinCEWarning())
-          continue; // B pressed — back to file list
+          if (g_wince_preset && !displayWinCEWarning())
+          { backToFileList = true; break; }
 
-        launchGame = displayControlsMenu();
-        if (!launchGame)
-          continue; // B pressed — back to options menu
+          launchGame = displayControlsMenu();
+          if (launchGame) break;
+          // B pressed on controls — loop back to the options menu
+        }
+        if (backToFileList)
+          continue;
       }
     }
 
@@ -5687,6 +6287,9 @@ int main(int argc, wchar *argv[])
       printf("Selected file  : %s\n", selectedFilePath);
     else
       printf("Booting to BIOS (no disc)...\n");
+    if (fromArgs)
+      printf("Launched by    : command line (-preset %s)\n",
+             g_arg_preset[0] ? g_arg_preset : "auto");
 
     if (g_matched_preset_name[0] != '\0')
       printf("Game preset    : %c%s%c applied\n",
@@ -5781,6 +6384,7 @@ int main(int argc, wchar *argv[])
       case 6: printf("VERY FAST+\n"); break;
       case 1: printf("FAST\n");      break;
       case 2: printf("NORMAL (DEFAULT)\n");    break;
+      case 7: printf("NORMAL+\n");   break;
       case 3: printf("QUALITY\n");   break;
     }
     printf("4BPP Mode      : ");
@@ -5820,6 +6424,7 @@ int main(int argc, wchar *argv[])
     printf("ARM7 STR Align : %s\n", g_arm7_str_align_preset ? "ON (ALIGNED WORD)" : "OFF (LEGACY)");
     printf("ARM7 Reset Fix : %s\n", g_arm7_reset_fix_preset ? "ON (SVC + LATCH)" : "OFF (SYSTEM MODE)");
     printf("AICA Race Fix  : %s\n", g_aica_race_preset ? "ON (FLYCAST)" : "OFF (LEGACY)");
+    printf("AICA DMA Read  : %s\n", g_aica_dma_read_preset ? "ON (FLYCAST)" : "OFF (LEGACY)");
     printf("AICA CA Clamp  : %s\n", g_aica_ca_clamp_preset ? "ON (LEA-3)" : "OFF (REAL HW)");
     printf("AICA SA Fix    : %s\n", g_aica_sa_fix_preset ? "ON (ANY ADDRESS)" : "OFF (LEGACY)");
     printf("AICA LPF       : %s\n", g_aica_lpf_preset ? "ON (FLYCAST)" : "OFF (NO FILTER)");
@@ -5861,6 +6466,13 @@ int main(int argc, wchar *argv[])
     printf("JIT Div32 Fix  : %s\n", g_div32_fix_preset ? "ON (64/32 EXACT)" : "OFF (32/32)");
     printf("Sched (order)  : %s\n", g_sched_preset ? "ON (DEADLINE)" : "OFF (CASCADE)");
     printf("Tex wrap guard : %s\n", g_tex_wrap_guard_preset ? "ON (SAFE WRAP)" : "OFF (LEGACY)");
+    printf("TLUT fix       : %s\n", g_tlut_fix_preset ? "ON (PER-RENDER COPY)" : "OFF (RING)");
+    printf("Pal stride fix : %s\n", g_pal_stride_fix_preset ? "ON (PALETTE NOT STRIDE)" : "OFF (LEGACY)");
+    printf("Decal fix      : %s\n", g_decal_fix_preset ? "ON (TEXTURE ONLY)" : "OFF (MODULATE)");
+    printf("TA arena fix   : %s\n", g_ta_arena_fix_preset ? "ON (BOUNDED + CARRY)" : "OFF (LEGACY)");
+    printf("TA ctx fix     : %s\n", g_ta_ctx_fix_preset ? "ON (SPLIT AT LIST INIT)" : "OFF (LEGACY)");
+    printf("VBlank fb fix  : %s\n", g_vbl_fb_fix_preset ? "ON (NO VRAM BLIT AFTER 3D)" : "OFF (MAGIC WORD ONLY)");
+    printf("VBlank flip fix: %s\n", g_vbl_flip_fix_preset ? "ON (FLIP AT VBLANK, LAST RENDER WINS)" : "OFF (FLIP EVERY RENDER)");
     printf("Strip dedup    : %s\n", g_strip_dedup_preset == 2 ? "SKIP REPEATED" :
                                     g_strip_dedup_preset == 1 ? "CENSUS (LOG ONLY)" : "OFF (LEGACY)");
     printf("Tex clamp fix  : %s\n", g_tex_clamp_fix_preset ? "ON (PER POLYGON)" : "OFF (LEGACY)");
@@ -5884,6 +6496,7 @@ int main(int argc, wchar *argv[])
     printf("Frame Prof     : %s\n", g_frame_prof_preset == 2 ? "ON + TAIL FRAMES" :
                                      g_frame_prof_preset == 1 ? "ON (LOGS [FPROF])" : "OFF");
     printf("Disc Census    : %s\n", g_disc_census_preset ? "ON (LOGS [DISC])" : "OFF");
+    printf("Scene Log      : %s\n", g_scene_log_preset ? "ON (LOGS [SCN])" : "OFF");
     printf("Vertex Color Fix: %s\n", g_vertex_color_preset ? "ON" : "OFF");
     printf("Blend Mode     : %s\n", g_blend_mode_preset ? "ON (CORRECT)" : "OFF (LEGACY)");
     printf("RGB565 Opq Alpha: %s\n", g_rgb565_opaque_alpha_preset ? "ON (FMT0+FMT1)" : "OFF (FMT0 ONLY)");
@@ -5913,6 +6526,7 @@ int main(int argc, wchar *argv[])
       case 1: printf("WIDE\n");          break;
       case 2: printf("TIGHT\n");         break;
     }
+    printf("Far Clamp      : %s\n", g_far_clamp_preset ? "ON (W 100000)" : "OFF (W 10000)");
     printf("Legacy Depth   : %s\n", g_legacy_depth_preset ? "ON" : "OFF (Default)");
     printf("Depth Clip     : ");
     switch (g_depth_clip_preset) {
@@ -5930,6 +6544,8 @@ int main(int argc, wchar *argv[])
     printf("Async Render   : %s\n", g_async_render_preset ? "ON (FASTER?)" : "OFF (LEGACY)");
     printf("TMEM Cache     : %s\n", g_tmem_cache_preset ? "ON (FASTER?)" : "OFF (LEGACY)");
     printf("CDDA Music     : %s\n", g_cdda_preset ? "ON (CD MUSIC)" : "OFF (LEGACY)");
+    printf("CDDA Clock     : %s\n", g_cdda_clock_preset ? "REAL TIME (DRIVE)" : "EMULATED (LEGACY)");
+    printf("Sound Clock    : %s\n", g_sound_clock_preset ? "REAL TIME" : "EMULATED (EXACT)");
     printf("CDDA Pause Fix : %s\n", g_cdda_pause_fix_preset ? "ON (KEEP POS)" : "OFF (TO FAD 150)");
     printf("CDDA State Fix : %s\n", g_cdda_state_fix_preset ? "ON (FLYCAST)" : "OFF (LEGACY)");
     printf("CDI Header Fix : %s\n", g_cdi_hdr_fix_preset ? "ON (CDIRIP RULE)" : "OFF (LEGACY)");
@@ -5946,12 +6562,17 @@ int main(int argc, wchar *argv[])
     printf("Fog Index Fix  : %s\n", g_fog_index_preset ? "ON (DENSITY/W)" : "OFF (W*DENSITY)");
     printf("RTC From Host  : %s\n", g_rtc_host_preset ? "ON (WII CLOCK)" : "OFF (SAVED VALUE)");
     printf("Idle Kamui     : %s\n", g_idle_kamui_preset ? "ON (1 TURN/SLICE)" : "OFF (LEGACY)");
+    printf("Idle Hook      : %s\n", g_idle_hook_preset ? "ON (1 TURN/SLICE)" : "OFF (LEGACY)");
     printf("Idle Shinobi   : %s\n", g_idle_shinobi_preset ? "ON (DEBT TIL IRQ)" : "OFF (LEGACY)");
     printf("Idle X3 Back   : %s\n", g_idle_x3_preset ? "ON (X3 BACKWARD)" : "OFF (X30, LEGACY)");
+    printf("MMIO Pair Fix  : %s\n", g_mmio64_fix_preset ? "ON (FRn AT ADDR)" : "OFF (LEGACY)");
     printf("Flash Chip     : %s\n", g_flash_chip_preset ? "ON (AMD COMMANDS)" : "OFF (PLAIN RAM)");
     printf("Flash Save     : %s\n", g_flash_save_preset ? "ON (AT EXIT)" : "OFF (NEVER SAVED)");
     printf("Mute 16bit PCM : %s\n", g_mute_pcm16_preset ? "ON (SILENCED)" : "OFF (LEGACY)");
     printf("AICA Fast      : %s\n", g_aica_fast_preset ? "ON (FASTER)" : "OFF (LEGACY)");
+    printf("AICA Rel Cull  : %s\n", g_aica_rel_cull_preset == 3 ? "ON (-48 DB TAILS)" :
+                                    g_aica_rel_cull_preset == 2 ? "ON (-60 DB TAILS)" :
+                                    g_aica_rel_cull_preset == 1 ? "ON (-72 DB TAILS)" : "OFF (EXACT)");
     printf("ADPCM Loop Fix : %s\n", g_adpcm_loop_preset ? "ON (KEEP STATE)" : "OFF (RESET/LAP)");
     printf("BG Polygon     : %s\n", g_bg_poly_preset ? "ON (CORRECT)" : "OFF (FASTER)");
     printf("X Scaler       : %s\n", g_x_scaler_preset ? "ON (DEFAULT)" : "OFF (LEGACY)");
@@ -6055,3 +6676,5 @@ int os_msgbox(const wchar *text, unsigned int type)
   printf("OS_MSGBOX: %s\n", text);
   return 0;
 }
+
+#endif // NDC_PRESETS_ONLY (Wii-only menu / boot / platform code)

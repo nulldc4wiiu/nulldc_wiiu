@@ -215,6 +215,26 @@ extern "C" int get_8bpp_preset();
 extern "C" int get_jojo_fix_preset();
 #define JOJO_FIX() (get_jojo_fix_preset() != 0)
 
+// CI4/CI8 palettes (TLUTs) come from a per-render converted copy of the whole
+// palette RAM instead of a 16-slot staging ring. The GP reads a TLUT from
+// memory only when it reaches the load in the FIFO; once the CPU runs more than
+// 16 palette changes ahead (any game that stops being CPU-bound - SF3 3rd
+// Strike under tex_cache=normal_plus), the ring is rewritten under it and
+// draws pick up another draw's colours. See tlut_mirror_get().
+extern "C" int get_tlut_fix_preset();
+#define TLUT_FIX() (get_tlut_fix_preset() != 0)
+
+// A palettised TCW (PixelFmt 5/6) has no StrideSel/ScanOrder: bits 21-26 are
+// PalSelect, so bits 25/26 are PalSelect bits 4/5. The texture cache read them
+// as StrideSel+ScanOrder anyway, so any 4BPP texture on palette bank 48-63 (8BPP:
+// bank 3) was taken for a dynamic stride surface and NEVER cached: re-decoded on
+// every bind. Super Puzzle Fighter's 256x256 background (bank 61) was decoded 104
+// times per render, ~1.3 ms each under ci4_fast: 7 FPS. i4_stub hid it (its
+// "decode" writes nothing). On: palette textures are never stride surfaces.
+// See stride_dyn in SetTextureParams().
+extern "C" int get_pal_stride_fix_preset();
+#define PAL_STRIDE_FIX() (get_pal_stride_fix_preset() != 0)
+
 // VQ textures decoded to GX_TF_CMPR (DXT1) instead of 16bpp — see
 // texture_VQ_CMPR(). 4 bits/texel instead of 16, which is what lets a VQ
 // texture fit its address-derived cache slot instead of needing the overflow
@@ -258,6 +278,49 @@ extern "C" int get_texture_cache_preset();
 #define CACHE_EXTRA()       (get_texture_cache_preset() == 4) // Perfect Result (to the cost of FPS) — For Debug only
 #define CACHE_EXTRA_DEBUG() (get_texture_cache_preset() == 5) // Pure bump allocation, always re-decode — For Debug only
 #define CACHE_VERY_FAST_PLUS() (get_texture_cache_preset() == 6) // VERY_FAST slots, sized fallback, content-validated
+#define CACHE_NORMAL_PLUS()    (get_texture_cache_preset() == 7) // NORMAL arena, validated by VRAM page write stamps
+
+// CACHE_NORMAL_PLUS sits between NORMAL and QUALITY.
+//
+// NORMAL (and FAST, VERY_FAST, VERY_FAST_PLUS) decide a cached texture is still
+// good by looking at ONE word of it: the 0xDEADBEEF sentinel written over its
+// first word after the decode (VQ: the first codebook word ^ the first index
+// byte). The game rewriting that word is the only change they can see. A game
+// that uploads into the MIDDLE of a texture is invisible to them, and 2D
+// fighters do exactly that: their sprite pages are atlases the game refills
+// tile by tile with the current animation frame, and the first tile is rarely
+// the one that changed. The cache keeps drawing last frame's tiles beside this
+// frame's - characters "move like a puzzle" (Street Fighter III 3rd Strike,
+// Guilty Gear X). QUALITY is immune only because it re-decodes every texture
+// it binds, every frame, which is also why it is slow.
+//
+// NORMAL_PLUS keeps NORMAL's persistent arena (so a static texture is decoded
+// once, not once per frame) and replaces the one-word check with the real
+// question - "was any byte this texture is decoded from written since it was
+// decoded?":
+//
+//  1. Every VRAM write path the emulator owns stamps the 2 KB page it lands on
+//     with the current render epoch (dc/pvr/vram_track.h): the 32-bit area
+//     handlers, store-queue and DMA block copies into either area, the TA
+//     direct-texture path, the YUV converter, and our own RTT copy-back.
+//     DoRender() advances the epoch once per render.
+//  2. A texture records the epoch it was decoded at. A bind re-decodes it when
+//     any page under its source span (codebook, mip chain and all - see
+//     tex_src_span()) carries a stamp >= that epoch. Two-level stamps keep this
+//     at one or two loads for a texture nothing touched, and it runs once per
+//     texture per render (wcheck), not once per bind.
+//  3. The one path no hook sees: SH4 stores straight into the direct-mapped
+//     64-bit area (JIT, interpreter and FASTMEM all write vram.data with no
+//     handler). An 8-probe content fingerprint over the span backstops it -
+//     much wider than NORMAL's one word, and the DEBUG MESSAGE audit below
+//     counts whatever still slips past it (stale= in the [TEXC] line).
+//  4. NO sentinel is written. Once a texture can be re-decoded because a
+//     neighbouring tile changed, a sentinel left over its first word would be
+//     decoded as two garbage texels; and nothing needs it any more.
+//
+// It also takes VERY_FAST_PLUS fix 1 (stride surfaces sized for the 512-wide
+// decode, so they cannot overrun a neighbour in the persistent arena). NORMAL
+// itself is left exactly as it was, for the presets tuned against it.
 
 // CACHE_VERY_FAST_PLUS sits between VERY_FAST and FAST.
 //
@@ -318,7 +381,7 @@ extern "C" int get_texture_cache_preset();
 //
 // FAST and NORMAL are deliberately left exactly as they were, so the game
 // presets tuned against them keep the behaviour they were tested with.
-#define CACHE_NORMAL_FAMILY() (CACHE_NORMAL() || CACHE_VERY_FAST_PLUS())
+#define CACHE_NORMAL_FAMILY() (CACHE_NORMAL() || CACHE_VERY_FAST_PLUS() || CACHE_NORMAL_PLUS())
 
 // Per Polygon Z Write
 extern "C" int get_ppz_write_preset();
@@ -328,6 +391,132 @@ extern "C" int get_ppz_write_preset();
 // DecalAlpha shading fix (cars in Crazy Taxi 1)
 extern "C" int get_decal_alpha_preset();
 #define DECAL_ALPHA_FIX() (get_decal_alpha_preset() == 1)
+
+// Decal shading (decal_fix)
+//
+// TSP.ShadInstr 0 is Decal: PIXRGB = TEXRGB (+ offset), PIXA = TEXA. The
+// vertex colour plays no part at all, so a game may send any value there.
+// Flycast's shader does exactly `color = texcol` for it. This renderer put
+// GX_MODULATE (texture x vertex colour) on every textured strip, so a Decal
+// surface came out as texture x whatever the game left in the colour slot.
+//
+// Soldier of Fortune (2026-11-09 [SIG] census) sends 0x00000000 there: ~1150
+// opaque world strips (Decal, Src One/Dst Zero) and ~1150 translucent lightmap
+// strips (Decal, Src Zero/Dst OtherColor, i.e. framebuffer *= lightmap) per
+// frame. Modulate turned both into black, so the base walls were black and the
+// lightmap pass then multiplied the whole level by zero. Only the ModulateAlpha
+// strips (characters, lamp) survived.
+//
+// ON puts GX_REPLACE (texture colour and alpha, no rasterised colour) on stage
+// 0 for ShadInstr 0, which is the hardware rule. Offset colour and fog stages
+// read CPREV after it, as they do after MODULATE. OFF = legacy MODULATE.
+extern "C" int get_decal_fix_preset();
+#define DECAL_FIX() (get_decal_fix_preset() == 1)
+
+// TA arena fix (ta_arena_fix) -- GitHub issue #16, "GFX FIFO: Unknown Opcode"
+// after a stretch of mad vertices (18 Wheeler, Castlevania HALL, Demolition
+// Racer, Magforce Racing, Moho, NHL 2K, South Park Rally, Test Drive 6 2P).
+//
+// Every strip is recorded as lists[i].ptr = curVTX at its first vertex, then
+// overwritten with count = curVTX - ptr at its last. reset_vtx_state() rewinds
+// curVTX/curLST to the arena start after each render, but a STARTRENDER can
+// arrive while the TA is in the MIDDLE of a strip (the game's render-done or
+// vblank interrupt kicks the render while the main loop is still feeding the
+// next list -- timing-dependent, hence JIT-only / HALL-only / 2P-only). The
+// open strip then ends against lists[0].ptr, which still holds the previous
+// frame's lists[0] COUNT: count = (curVTX - (Vertex*)0x8000000x) is a huge
+// number. Flagged, the draw loop masks it to 15 bits and every later strip of
+// the frame is drawn from the wrong offset (mad vertices). Unflagged, it goes
+// straight to GX_Begin(), whose count is a u16: GX expects (count & 0xFFFF)
+// vertices, the loop sends them all, the FIFO desyncs, and drawVTX walks off
+// into wild memory (the "Unknown Pointer" lines in the Dolphin logs).
+// Separately, nothing bounds lists[]/listModes[] at all (the only cap is 38K
+// vertices, checked at polygon headers only), and right behind them in BSS
+// sit s_texmap, listTileClip and gp_fifo -- the GX FIFO itself.
+//
+// ON (default): reset_vtx_state() carries an open strip (and the polygon
+// header in effect) to the start of the fresh arena so it ends with a real
+// count; every arena gets a hard stop (vertex writes past the end land in a
+// 4-slot sink, strips/headers past the end are dropped until the next header
+// resets the arena, like the 38K vertex cap); a strip whose count is negative
+// or above the draw loop's 0x7FFF mask is dropped. NotDC (PS3) has the same
+// caps (MAX_VTX/MAX_STRIPS/MAX_PARAMS). Fires print one [ARENA] line each
+// (rate limited) to /ndclog.txt. OFF = legacy, no checks.
+extern "C" int get_ta_arena_fix_preset();
+#define TA_ARENA_FIX() (get_ta_arena_fix_preset() == 1)
+
+// TA context fix (ta_ctx_fix) -- issue #16's second half: geometry vanishing
+// and coming back, one frame at a time, exactly when ta_arena_fix logs
+// "RESET MID-STRIP" (Magforce Racing log, 2026-11-09).
+//
+// The real PVR double-buffers: the TA writes the list it is building at
+// TA_ISP_BASE while a render reads the finished one at PARAM_BASE, so a game
+// may start building frame N+1 (TA_LIST_INIT) and only then STARTRENDER frame
+// N. This renderer has ONE flat buffer and renders everything accumulated:
+// that render draws N plus the head of N+1 (doubled/misplaced objects), and the
+// next one draws only N+1's tail (missing objects) -- a mid-strip render is just
+// the visible symptom of landing inside N+1.
+//
+// ON (default): every TA_LIST_INIT marks where the new list starts in the
+// buffer (cursors, the list boundaries and depth range of the data before it,
+// and its context = TA_ISP_BASE & 0xF00000, Flycast's key). A STARTRENDER whose
+// PARAM_BASE & 0xF00000 names a different context than the list being built
+// renders only what lies before the mark; the new list's head is then moved to
+// the start of the fresh buffer and keeps building there. Anything else (same
+// context, no mark, RTT_KEEP_LIST / RTT_CARRY_OVERLAY in play) = legacy, so a
+// game that never builds ahead never takes this path. OFF = legacy.
+extern "C" int get_ta_ctx_fix_preset();
+#define TA_CTX_FIX() (get_ta_ctx_fix_preset() == 1)
+
+// Scene log (scene_log, options page 8 LOGS) -- the [SCN]/[SIG] pass logger,
+// formerly the compile-time SCENE_DEBUG_LOG. Read once per frame into
+// g_scene_log_cached (see the reset in reset_vtx_state's neighbour and
+// glob_param_bdc, which needs it to keep listTileClip[] per polygon).
+extern "C" int get_scene_log_preset();
+#define SCENE_LOG() (get_scene_log_preset() != 0)
+
+// VBlank framebuffer fix (vbl_fb_fix) -- Toy Racer flicker, 2026-11-10.
+//
+// VBlank() blits the VRAM framebuffer at FB_R_SOF1 to screen whenever its first
+// pixel no longer holds FB_PRESENT_MAGIC ("the CPU drew this frame"). 3D renders
+// never write their picture back to VRAM, so that blit shows a stale image, and
+// when it fires in the same vblank as a 3D present the two alternate every
+// vblank. Toy Racer with split_screen=both did exactly that: per vblank one
+// 20-strip pass (PARAM_BASE 000000) + one 1138-strip pass (400000), and the
+// [TOYR] fc counter rose by TWO per pair, the second being VBlank()'s
+// PresentFramebuffer() (the only other FrameCount++ that can fire there). The
+// marker was missing because the composer stamps the FIRST pass's FB_W_SOF1,
+// not the buffer the game then scans out (most likely; [TOYR] vfb= confirms).
+//
+// ON (default): a vblank with a 3D frame presented since the previous one, or
+// with a composed frame still waiting in the EFB, never blits VRAM; it re-arms
+// the marker at FB_R_SOF1 instead, so only a CPU write AFTER this vblank counts
+// -- Flycast's render_called + per-vblank framebuffer watch. Pure CPU-drawn
+// games never present a 3D frame and keep the legacy path. OFF = legacy.
+extern "C" int get_vbl_fb_fix_preset();
+#define VBL_FB_FIX() (get_vbl_fb_fix_preset() == 1)
+
+// VBlank flip fix (vbl_flip_fix) -- Toy Racer black screen, 2026-11-10.
+//
+// Every 3D render used to go to the screen the moment it finished. The PVR does
+// not work that way: a render only writes a framebuffer, and the display shows
+// whatever that framebuffer holds when it is scanned out. A game that renders
+// twice per vblank (Toy Racer: a 20-strip pass from PARAM_BASE 000000, then 0.4
+// ms later the whole scene from 400000) therefore had BOTH presented, and with
+// ASYNC_RENDER() it was worse: the second render's DoRender() opens with
+// gx_sync_pending(), which flipped the display to the first, near-empty, black
+// frame, and the scene's own flip only came at the next vblank ~16 ms later --
+// so the black frame was the one on screen almost all the time.
+//
+// ON (default): a finished 3D frame (DoRender's display tail, composed frames)
+// is copied into the back XFB but not flipped. A later render in the same vblank
+// waits for the GPU and copies over the same back buffer; VBlank() flips what is
+// there and swaps buffers -- the last render of the vblank wins, like scanout.
+// Other present paths (2D blit, reset) still flip a waiting frame first. As a
+// side effect the non-async path becomes double-buffered too. OFF = legacy:
+// every render flips as soon as it is done.
+extern "C" int get_vbl_flip_fix_preset();
+#define VBL_FLIP_FIX() (get_vbl_flip_fix_preset() == 1)
 
 // 2D Framebuffer Rendering
 extern "C" int get_framebuffer_2d();
@@ -772,11 +961,14 @@ static unsigned s_logo_sig_used = 0; // signature-triggered passes so far (LOGO_
 //      (texture addr/fmt, blend, alpha, first vertex colour)? All-off-screen,
 //      all-zero-alpha or all-clear-colour geometry reads as "blank" on a real
 //      TV despite being submitted correctly. -> [SCN] per-strip lines.
-// Compile-time, not DEBUG_MESSAGE()-gated, exactly like SCOPE_DEBUG_LOG /
-// LOGO_DEBUG_LOG above: the per-strip bbox scan is too expensive for a
-// shipping build, and at 0 none of it is compiled at all.
+// RUNTIME since 2026-11-10 (World Series Baseball 2K2, all-black menu): the
+// logger is always compiled in (SCENE_DEBUG_LOG 1) and switched by the
+// `scene_log` preset -- options page 8 (LOGS) row SCENE LOG, or scene_log=on in
+// game_presets.cfg. Off, the cost is one cached-bool test per StartRender plus
+// one per polygon header; the bbox scan only runs inside a burst. No rebuild
+// needed to arm it any more; the other two probes above stay compile-time.
 //
-// OFF: round 3 (2026-09-04) found what it was re-armed for. Puyo21.txt caught
+// Round 3 (2026-09-04) found what it was re-armed for. Puyo21.txt caught
 // the intro/main screen's THIRD layering bug in one 9-strip frame: `054000`
 // (ARGB1555 1024x512, full-screen) is the LAST strip submitted, col=FFFFFFFF
 // (opaque at the source — not an alpha-forcing bug, `vtx_alpha=on` correctly
@@ -797,15 +989,32 @@ static unsigned s_logo_sig_used = 0; // signature-triggered passes so far (LOGO_
 //     depth-based (trans_sort, autosort) can order this content.
 //   * `col=` in the per-strip line is the vertex colour BEFORE any alpha
 //     forcing — read it before blaming `vtx_alpha` a second time.
-// Flip to 1 and rebuild to re-arm it for the next game; nothing else needs
-// changing (see feedback-quiet-diagnostics in project memory).
-#define SCENE_DEBUG_LOG 0
+// (see feedback-quiet-diagnostics in project memory: turn scene_log back off once
+// it has answered its question.)
+// 2026-11-05, F1 World Grand Prix II (garbage gameplay frame, split_screen no
+// help): the header now also prints the clip / write / region / scaler
+// registers and each strip carries its user tile clip (tc=). One Dolphin capture
+// answered it: every frame is a 256x256 bit-24 mirror pass (W_SOF1=01462740,
+// XCLIP/YCLIP 0..255, 776 strips) then the display pass. With
+// render_to_texture=off the mirror pass is dropped but its list is NOT consumed,
+// so the display pass drew 776 + 3329 strips: the rear-view camera's geometry
+// painted into the top-left of the screen. Fix = render_to_texture=on (preset,
+// no code). Safe to re-arm for the next game.
+// 2026-11-09, Soldier of Fortune (most world textures black): the per-strip
+// lines now also carry off/gou/fog/mip/clr/spc/tsp/tcw/uv range, and every burst
+// ends with [SIG] lines: strips grouped by full render state with blk=1
+// (vertex-0 RGB zero) / a0=1 (vertex-0 alpha zero) flags. One capture answered
+// it: ~1150 OP + ~1150 TR (lightmap, Src Zero/Dst OtherColor) strips per frame
+// are ShadInstr 0 = Decal with col=00000000, and this renderer modulated Decal by
+// the vertex colour -> DECAL_FIX() (GX_REPLACE). Safe to re-arm.
+#define SCENE_DEBUG_LOG 1 // compiled in; runtime-gated by SCENE_LOG()
 
 #define SCN_BURST        4    // passes per burst (consecutive passes are nearly
                               // identical; 4 is plenty and keeps the SD log small)
-#define SCN_QUIET_PASSES 200  // render passes of quiet between bursts
+#define SCN_QUIET_PASSES 400  // render passes of quiet between bursts
 #define SCN_HEARTBEAT    120  // proof-of-life line every N passes, always
-#define SCN_MAX_STRIPS   128  // per-strip lines per dumped pass. Was 40, which
+#define SCN_RAW_BLOCKS   96   // [RAW] 32-byte TA blocks dumped unparsed per burst
+#define SCN_MAX_STRIPS   160 // per-strip lines per dumped pass. Was 40, which
                               // truncated Puyo Puyo's ~73-strip frames right
                               // where the interesting geometry lives: a strip
                               // drawn ON TOP of everything is by definition the
@@ -944,6 +1153,13 @@ extern "C" int get_tex_clamp_fix_preset();
 // cut around them. Cached once per frame in reset_vtx_state().
 extern "C" int get_inf_vtx_preset();
 #define INF_VTX_FIX() (get_inf_vtx_preset())
+
+// FAR_CLAMP (wii/main.cpp): vert_base() floors the PVR's 1/W at 0.0001, so every
+// vertex beyond W = 10000 shares one depth (Maximum Speed: 56-70% of a frame).
+// On: floor 0.00001 (W <= 100000, DoRender's 128K sanity cap still passes).
+// Applied through g_vert_z_clamp, refreshed once per frame in reset_vtx_state().
+extern "C" int get_far_clamp_preset();
+#define FAR_CLAMP() (get_far_clamp_preset())
 
 // ── STRIP_DEDUP: skip the work a strip repeats from the strip before it ─────
 // A game that draws many copies of ONE model -- ChuChu Rocket's mouse mania is
@@ -1287,8 +1503,31 @@ int frame_counter;
 // it -- which matters because the waits taken OUTSIDE DoRender() (StartRender,
 // PresentFramebuffer) are exactly the ones a render-time average hides. Both
 // compile to the bare GX call plus a not-taken branch while the preset is off.
-static INLINE void fp_GX_DrawDone()     { FP_T0(t); GX_DrawDone();     FP_ACC(gxw, t); }
-static INLINE void fp_GX_WaitDrawDone() { FP_T0(t); GX_WaitDrawDone(); FP_ACC(gxw, t); }
+// [TET] accumulators (Sega Tetris slowdown probe, 2026-11-09; the report is
+// tet_census_pass() above StartRender, gated by if(1) there). Unconditional and
+// independent of FRAME_PROF so one preset-free run answers "where does a heavy
+// frame go". Plain adds: one per DoRender, one per GP wait, one per texture
+// decode, one per bind -- nothing per strip or per vertex.
+static u64 s_tet_gxw   = 0;   // ticks blocked on the GP, every wait in this file
+static u64 s_tet_rend  = 0;   // ticks inside DoRender() (includes its decodes + waits)
+static u64 s_tet_dec_t = 0;   // ticks decoding textures (the cache-miss path)
+static u32 s_tet_dec   = 0;   // texture decodes (cache misses)
+static u32 s_tet_binds = 0;   // SetTextureParams() calls (one per param header)
+static u32 s_tet_drawn = 0;   // DoRender() runs
+static u32 s_toyr_vbl  = 0;   // [TOYR] VBlank() calls, for passes-per-vblank cadence
+static u32 s_toyr_vfb  = 0;   // [TOYR] VBlank() VRAM framebuffer blits (PresentFramebuffer)
+static u32 s_toyr_cmp  = 0;   // [TOYR] split_compose_present() frames actually shown
+static u32 s_toyr_gate = 0;   // [TOYR] VBL_FB_FIX() vblanks that skipped the VRAM blit
+static u32 s_toyr_vrep = 0;   // [TOYR] VBL_FLIP_FIX() frames replaced before their vblank flip
+// VBL_FB_FIX(): a 3D frame went to the display since the last VBlank(). Set by
+// every 3D present (DoRender's display tail, split_compose_present, 2D-after-3D),
+// read and cleared by VBlank(). Plain store, nothing per strip.
+static bool s_vbl_3d_present = false;
+#define TET_TICKS()       gettime()
+#define TET_REND_DONE(dt) do { s_tet_rend += (dt); s_tet_drawn++; } while (0)
+
+static INLINE void fp_GX_DrawDone()     { FP_T0(t); const u64 _tt = TET_TICKS(); GX_DrawDone();     s_tet_gxw += TET_TICKS() - _tt; FP_ACC(gxw, t); }
+static INLINE void fp_GX_WaitDrawDone() { FP_T0(t); const u64 _tt = TET_TICKS(); GX_WaitDrawDone(); s_tet_gxw += TET_TICKS() - _tt; FP_ACC(gxw, t); }
 
 // The FIFO is the command buffer for the GX hardware. 
 // 256KB is a standard size for most homebrew applications. May need more for NullDC4Wii to avoid FIFO error ?
@@ -1298,6 +1537,10 @@ static INLINE void fp_GX_WaitDrawDone() { FP_T0(t); GX_WaitDrawDone(); FP_ACC(gx
 // Declared here rather than with the preset block at the top of the file:
 // that block sits above every #include, so u32 does not exist yet up there.
 extern "C" int yuv_conv_lookup(u32 addr, u32 *out_w, u32 *out_h);
+
+// CACHE_NORMAL_PLUS: VRAM page write stamps, kept by dc/ (see the macro block
+// at the top of this file).
+#include "dc/pvr/vram_track.h"
 
 using namespace TASplitter;
 
@@ -1641,6 +1884,18 @@ static void DrawXfbFpsText(void *xfb)
 // before that path programs its own.
 static bool s_gx_pending = false;
 static int  s_gx_pending_fb = 0;
+// VBL_FLIP_FIX(): the queued async frame was queued WITHOUT swapping fb (it sits
+// in frameBuffer[fb], the back buffer, and a later render of the same vblank
+// copies over it). Whoever flips it swaps fb afterwards.
+static bool s_gx_pending_vf = false;
+// VBL_FLIP_FIX(): its vblank came while the GPU was still drawing it, so it is
+// the frame that should be on screen -- the next render flips it first (legacy
+// behaviour) instead of replacing it. Without this, a game that starts its
+// render just before the vblank would never get a frame on screen at all.
+static bool s_gx_pending_due = false;
+// VBL_FLIP_FIX(), non-async path: a finished frame (copy complete, FPS text
+// drawn) waits in frameBuffer[fb] for VBlank() to flip it.
+static bool s_vf_pending = false;
 
 // Set from the GX draw-done interrupt (callback registered in InitRenderer).
 // Lets VBlank() apply the deferred flip without blocking when the GPU already
@@ -1653,8 +1908,19 @@ static void gx_drawdone_cb(void)
   s_gx_done_irq = true;
 }
 
+// VBL_FLIP_FIX(), non-async: put the waiting back buffer on screen, swap.
+static void vf_flip_now()
+{
+  VIDEO_SetNextFramebuffer(frameBuffer[fb]);
+  VIDEO_Flush();
+  fb ^= 1;
+  s_vf_pending = false;
+}
+
 static void gx_sync_pending()
 {
+  if (s_vf_pending)
+    vf_flip_now(); // a non-async VBL_FLIP_FIX frame goes out before this path's own
   if (!s_gx_pending)
     return;
   fp_GX_WaitDrawDone(); // GPU finished the queued frame's draws + display copy
@@ -1664,6 +1930,33 @@ static void gx_sync_pending()
   VIDEO_SetNextFramebuffer(frameBuffer[s_gx_pending_fb]);
   VIDEO_Flush();
   s_gx_pending = false;
+  s_gx_pending_due = false;
+  if (s_gx_pending_vf)
+  {
+    fb ^= 1;        // VBL_FLIP_FIX(): it was queued in the back buffer, swap now
+    s_gx_pending_vf = false;
+  }
+}
+
+// DoRender()'s own entry. The GPU must be idle before this render re-decodes
+// texture slots, but under VBL_FLIP_FIX() a finished frame waiting for its
+// vblank must NOT be flipped here: this render may be the one that replaces it
+// (two renders in one vblank -- only the last reaches the screen). A frame
+// queued by the legacy path is flipped exactly as before.
+static void gx_sync_for_render()
+{
+  if (s_gx_pending && s_gx_pending_vf && !s_gx_pending_due)
+  {
+    fp_GX_WaitDrawDone(); // idle GPU; the frame stays queued for VBlank()
+    return;
+  }
+  if (s_gx_pending)
+  {
+    gx_sync_pending();    // legacy async frame, or a VBL_FLIP_FIX one whose
+    return;               // vblank already passed: flip now, as before
+  }
+  // s_vf_pending (non-async VBL_FLIP_FIX): its copy completed at the tail,
+  // nothing to wait for; VBlank() flips it unless this render replaces it.
 }
 
 // Non-blocking flavor, called every vblank: apply the queued frame's flip only
@@ -1671,6 +1964,8 @@ static void gx_sync_pending()
 // next gx_sync_pending() or vblank picks it up).
 static void gx_present_if_done()
 {
+  if (s_vf_pending)
+    vf_flip_now(); // VBL_FLIP_FIX(), non-async: the vblank is the flip point
   if (s_gx_pending && s_gx_done_irq)
   {
     DrawXfbFpsText(frameBuffer[s_gx_pending_fb]);
@@ -1678,6 +1973,16 @@ static void gx_present_if_done()
     VIDEO_SetNextFramebuffer(frameBuffer[s_gx_pending_fb]);
     VIDEO_Flush();
     s_gx_pending = false;
+    s_gx_pending_due = false;
+    if (s_gx_pending_vf)
+    {
+      fb ^= 1;      // VBL_FLIP_FIX(): queued in the back buffer, swap now
+      s_gx_pending_vf = false;
+    }
+  }
+  else if (s_gx_pending && s_gx_pending_vf)
+  {
+    s_gx_pending_due = true; // its vblank is now: the next render must show it, not replace it
   }
 }
 
@@ -1845,13 +2150,20 @@ static void logo_dump_decoded(const char *what);
 struct TextureCacheDesc
 {
   GXTexObj  tex;
-  GXTlutObj pal;
+  // CACHE_NORMAL_PLUS bookkeeping. These three words were a `GXTlutObj pal`
+  // that nothing ever read or wrote (TLUTs load from the ring in
+  // SetTextureParams), so the struct keeps its 64 bytes and skimp_slot()'s
+  // address-derived layout does not move by a byte.
+  u32  wepoch;          // vram_wepoch of the render that decoded this slot
+  u32  wcheck;          // vram_wepoch of the last render that found it clean
+  u32  waudit;          // DEBUG_MESSAGE(): hash of the whole source at decode (0 = none)
   u32  addr;            // orig_tex_addr this slot holds (0 = empty)
   bool has_pal;
-  u32  vq_codebook_w0;  // VQ fingerprint (cb_w0 ^ idx_w0)
+  u32  vq_codebook_w0;  // VQ fingerprint (cb_w0 ^ idx_w0); NORMAL_PLUS: tex_src_fingerprint()
   u32  slot_size;       // bump allocator: total bytes of this allocation
   u32  shape_key;       // CACHE_FAST/CACHE_NORMAL: non-address TCW/TSP bits (format/scan/stride/mip/size)
 };
+static_assert(sizeof(TextureCacheDesc) == 64, "skimp_slot() layout depends on this size");
 
 // -- CACHE_VERY_FAST: direct nullDC4Wii slot -------------------------------------
 // Slot position = vram_buffer[tex_addr * 2] - O(1), no lookup.
@@ -2007,6 +2319,8 @@ static u32 g_texc_m_stride = 0; // dynamic stride surface, contents changed
 static u32 g_texc_m_new    = 0; // slot is not holding this address (first use / evicted)
 static u32 g_texc_m_sent   = 0; // sentinel gone: the game overwrote the texture
 static u32 g_texc_m_shape  = 0; // shape_key or VQ fingerprint mismatch
+static u32 g_texc_m_dirty  = 0; // NORMAL_PLUS: a VRAM page under the texture was written
+static u32 g_texc_stale    = 0; // NORMAL_PLUS audit: a HIT whose source had changed anyway
 static u32 g_texc_wraps    = 0; // persistent arena filled and discarded every entry
 static u32 g_texc_mapfull  = 0; // 2048-slot map full: texture cannot be cached at all
 static u32 g_texc_arena    = 0; // PLUS binds that did not fit their skimp slot
@@ -2306,6 +2620,8 @@ static INLINE u32 stride_fingerprint(u32 base, u32 h, u32 pitch)
 static int s_last_cache_preset = -1;
 static int s_last_fmv_format   = -1;
 
+static void p4_render_tick(); // [P4] palette-texture census window, defined above SetTextureParams()
+
 static void tex_frame_reset()
 {
   // The cache preset can change from the in-game menu. Every offset already in
@@ -2352,6 +2668,8 @@ static void tex_frame_reset()
   // - it is persistent across frames by design.)
   s_fast_drained_frame = false;
 
+  p4_render_tick();   // [P4] window report + per-render re-decode table reset
+
   bump_reset();       // reset arena for new frame
   hash_map_reset();   // clear hash map — O(4 KB memset), fast on PPC
   // params.vram sentinels survive across frames.
@@ -2366,17 +2684,18 @@ static void tex_frame_reset()
   if (DEBUG_MESSAGE() && ++g_texc_frames >= 60)
   {
     u32 cached_pct = g_texc_binds ? (100u * (g_texc_binds - g_texc_decodes)) / g_texc_binds : 0u;
-    printf("[TEXC] p%d %uf binds=%u dec=%u (%u%% cached, %u/frame) miss: stride=%u new=%u sent=%u shape=%u | wraps=%u mapfull=%u arena=%u(vq=%u pal=%u oth=%u) allocs=%u allocKB=%u plusarena=%u wrapskip=%u drains=%u\n",
+    printf("[TEXC] p%d %uf binds=%u dec=%u (%u%% cached, %u/frame) miss: stride=%u new=%u sent=%u shape=%u dirty=%u | stale=%u wraps=%u mapfull=%u arena=%u(vq=%u pal=%u oth=%u) allocs=%u allocKB=%u plusarena=%u wrapskip=%u drains=%u\n",
            get_texture_cache_preset(), g_texc_frames, g_texc_binds, g_texc_decodes,
            cached_pct, g_texc_decodes / g_texc_frames,
-           g_texc_m_stride, g_texc_m_new, g_texc_m_sent, g_texc_m_shape,
-           g_texc_wraps, g_texc_mapfull, g_texc_arena,
+           g_texc_m_stride, g_texc_m_new, g_texc_m_sent, g_texc_m_shape, g_texc_m_dirty,
+           g_texc_stale, g_texc_wraps, g_texc_mapfull, g_texc_arena,
            g_texc_a_vq, g_texc_a_pal, g_texc_a_oth,
            g_texc_allocs, g_texc_alloc_kb, s_plus_arena_ok ? 1u : 0u, g_texc_wrapskip,
            g_texc_drains);
     fflush(stdout); // log is freopen'd to SD; without this the tail is lost
     g_texc_frames = g_texc_binds = g_texc_decodes = 0;
     g_texc_m_stride = g_texc_m_new = g_texc_m_sent = g_texc_m_shape = 0;
+    g_texc_m_dirty = g_texc_stale = 0;
     g_texc_wraps = g_texc_mapfull = g_texc_arena = g_texc_wrapskip = g_texc_drains = 0;
     g_texc_a_vq = g_texc_a_pal = g_texc_a_oth = 0;
     g_texc_allocs = g_texc_alloc_kb = 0;
@@ -2420,6 +2739,51 @@ PolyParam *OpaqueMod = 0;
 PolyParam *curMod = listModes;
 bool global_regd;
 
+// ── TA_ARENA_FIX() state (see the macro doc at the top of the file) ──────────
+// Arena capacities, in elements.
+#define TA_VTX_N ((s32)(sizeof(vertices)  / sizeof(vertices[0])))
+#define TA_LST_N ((s32)(sizeof(lists)     / sizeof(lists[0])))
+#define TA_MOD_N ((s32)(sizeof(listModes) / sizeof(listModes[0])))
+// Longest open strip reset_vtx_state() moves to the fresh arena start. Real
+// strips are a few dozen vertices; anything longer just restarts there.
+#define TA_CARRY_MAX 4096
+// Highest address a vertex write may START at: the arena's last 4 slots are a
+// sink (a sprite writes curVTX[0..3]). 0xFFFFFFFF = preset off, never fires.
+// Refreshed in reset_vtx_state() like the other cached preset flags, so the
+// per-vertex check is one load and one compare, no preset call.
+u32  g_ta_vtx_stop     = 0xFFFFFFFFu;
+bool g_ta_arena_cached = false;
+// An arena filled up: every strip is dropped (its vertices reclaimed) until
+// the arena resets -- at the render, or at the next polygon header past the
+// 38K vertex cap. Only ever set while the preset is on.
+bool g_ta_full = false;
+// A strip is open in the TA decoder (StartPolyStrip seen, EndPolyStrip not
+// yet). Kept unconditionally (two byte stores per strip); only read by
+// reset_vtx_state() under the preset.
+bool g_ta_strip_open = false;
+
+// ── TA_CTX_FIX() state (see the macro doc at the top of the file) ────────────
+// Where the list a TA_LIST_INIT started sits in the buffer, and everything
+// DoRender() needs to render the data BEFORE it on its own. Taken at every
+// TA_LIST_INIT that finds strips already in the buffer; dropped by every
+// reset_vtx_state() (the buffer it points into is gone).
+struct TaCtxMark
+{
+  bool        valid;
+  u32         inits;     // TA_LIST_INITs since the buffer last reset
+  VertexList *lst;       // first strip / vertex / header of the new list
+  Vertex     *vtx;
+  PolyParam  *mod;
+  VertexList *trans_lst, *pt_lst, *op_lst;   // older data's list boundaries
+  Vertex     *trans_vtx, *pt_vtx, *op_vtx;
+  PolyParam  *trans_mod, *pt_mod, *op_mod;
+  float       zmin, zmax;                    // older data's depth range
+};
+static TaCtxMark g_ta_mark;
+static u32  g_ta_build_ctx = 0;        // TA_ISP_BASE & 0xF00000 at the last TA_LIST_INIT
+static u32  g_ta_reset_seq = 0;        // bumped by every reset_vtx_state()
+static bool s_ta_ctx_rendering = false; // StartRender() is rendering the older data only
+
 // ── RTT_CARRY_OVERLAY() state ────────────────────────────────────────────────
 // When a bit-24 render is dropped in carry mode, StartRender() snapshots that
 // pass here and moves the frame origin past it. DoRender() then builds the
@@ -2439,6 +2803,7 @@ VertexList *carry_trans_lst = 0; // carried pass's own TR boundary (0 = none)
 // store listTileClip[], which is what splits the list — see the macro doc).
 VertexList *rtt_lst_end = 0;
 bool g_rtt_keep_cached = false;
+bool g_scene_log_cached = false; // SCENE_LOG(), refreshed once per frame
 
 u32 carry_clip_x = 0, carry_clip_y = 0;
 u32 carry_clip_w = 0, carry_clip_h = 0;
@@ -2719,7 +3084,9 @@ void strip_dedup_dump(double tdiff)
 bool  g_tex_clamp_fix_cached   = false; // same idea, for TEX_CLAMP_FIX(): read per texture bind
 bool  g_inf_vtx_cached         = false; // INF_VTX_FIX(), read once per frame
 bool  g_inf_vtx_seen           = false; // vert_base() made a W = 0 (1/W = +inf) vertex this frame
-float g_vert_z_clamp           = 0.0001f; // vert_base 1/W floor: 0.0001 normally,
+u32   g_dbg_vtx_ovf            = 0;     // [OVF]/[DEPTH] debug: times glob_param_bdc hit the 38K vertex cap and wiped the frame
+u32   g_dbg_z_lt4 = 0, g_dbg_z_lt5 = 0, g_dbg_z_zero = 0; // [DEPTH] debug: raw TA 1/W seen by vert_base (<1e-4, <1e-5, <=0/NaN) since the last [DEPTH] line
+float g_vert_z_clamp          = 0.0001f; // vert_base 1/W floor: 0.0001 normally,
                                         // 0.001 under LEGACY_DEPTH (1bb8c27).
                                         // A per-frame global rather than a
                                         // literal so the hot macro stays one
@@ -2869,6 +3236,23 @@ static void FogFrameSetup()
 // laid out for that. The legacy W * density ran the other way and, at a
 // typical density, put nearly every vertex in the last entry. W = 0 (1/W =
 // +inf, see INF_VTX) clamps to the last entry rather than dividing by zero.
+//
+// AUDIT NOTES (2026-11-12) -- fog_index is default OFF; revisit if digging here:
+//  * The rule is UNPROVEN either way. ON (density/W == density * raw 1/W) rests
+//    on Flycast's GLES shader + one PS3 result (Ecco). Against it: a hand-trace
+//    of Flycast's DIV_POS_Z path gave density*W (never run), and Walt Disney
+//    Magical Racing Tour on Dolphin needs fog=on + fog_index=OFF (ON gave a
+//    hang with a looping "8-bit VRAM writes" message -- mechanism UNEXPLAINED:
+//    no VRAM writes here and GX output doesn't feed the emulated CPU; re-run
+//    ON twice to see if it is reproducible, could be timing / a boot race).
+//  * Vertex::z (and the BG quad's z) is a true W: vert_base() does
+//    W = 1 / max(TA z, g_vert_z_clamp). So density/W == density * raw 1/W.
+//  * Far geometry and the BG are floored at W = 1/g_vert_z_clamp (1e4, 1e5 with
+//    FAR_CLAMP): ON drives them to index 0, OFF saturates them to index 127,
+//    so a sky quad gets OPPOSITE table ends under the two rules.
+//  * W = 0 (1/W = +inf) -> 255.999 under ON (nearest, last entry).
+//  * Cost: one fdivs per LUT-fogged vertex; re-inverting W loses a hair of
+//    precision (storing raw 1/W would avoid it, not worth a Vertex change).
 //
 // If a Wii test shows the ramp running the wrong way WITHIN each step (banded
 // or sawtooth fog rather than smooth), the two bytes of an entry are the pair
@@ -3059,12 +3443,115 @@ static u32 bg_lerp_color(u32 c0, u32 c1, u32 c2, f32 w0, f32 w1, f32 w2, bool fo
 u32 g_vtx_reset_seq = 0;
 #endif
 
+// ── TA_ARENA_FIX() helpers ───────────────────────────────────────────────────
+// [ARENA] lines: one per guard event, first 20 then every 500th, so a game
+// that trips a guard every frame cannot flood /ndclog.txt. A game the guards
+// never fire for writes only the ARMED line.
+static u32 s_arena_events = 0;
+static u32 s_arena_carries = 0; // mid-strip carries only; shown in the [MAD] line
+static void ta_arena_log(const char *what, s32 n)
+{
+  s_arena_events++;
+  if (s_arena_events <= 20 || (s_arena_events % 500) == 0)
+  {
+    printf("[ARENA] #%u %s n=%d frame=%u vtx=%d/%d strips=%d/%d params=%d/%d\n",
+           s_arena_events, what, (int)n, (u32)FrameCount,
+           (int)(curVTX - vertices), (int)TA_VTX_N,
+           (int)(curLST - lists), (int)TA_LST_N,
+           (int)(curMod - listModes), (int)TA_MOD_N);
+    fflush(stdout);
+  }
+}
+
+// A vertex is about to start past g_ta_vtx_stop: send it, and every vertex
+// after it, to the 4-slot sink at the end of the arena. The strip it belongs
+// to is dropped at EndPolyStrip (g_ta_full).
+static void __attribute__((noinline)) ta_vtx_full()
+{
+  if (!g_ta_full)
+  {
+    g_ta_full = true;
+    ta_arena_log("VTX FULL, strips dropped until the arena resets",
+                 (s32)(curVTX - vertices));
+  }
+  curVTX = vertices + TA_VTX_N - 4;
+}
+
+// EndPolyStrip()/sprite B could not record this strip (arena full, or a count
+// outside 0..0x7FFF). The caller returns without advancing curLST/curMod; a
+// pending polygon header stays pending for the next strip. n = curVTX - ptr.
+static void __attribute__((noinline)) ta_strip_drop(s32 n)
+{
+  if (!g_ta_full)
+  {
+    if (curLST >= lists + TA_LST_N - 1)
+    {
+      g_ta_full = true;
+      ta_arena_log("STRIPS FULL, strips dropped until the arena resets", n);
+    }
+    else if (global_regd && curMod >= listModes + TA_MOD_N - 1)
+    {
+      g_ta_full = true;
+      ta_arena_log("PARAMS FULL, strips dropped until the arena resets", n);
+    }
+    else
+      ta_arena_log(n < 0 ? "BAD COUNT, strip dropped" : "LONG STRIP, strip dropped", n);
+  }
+  // Give the dropped strip's vertices back (ptr is valid whenever n >= 0), so
+  // a run of dropped strips cannot walk curVTX into the sink.
+  if (n >= 0)
+    curVTX = curLST->ptr;
+}
+
 // Resets internal pointers for the next frame's vertex list.
 void reset_vtx_state()
 {
 #if LOGO_DEBUG_LOG
   g_vtx_reset_seq++;
 #endif
+  // TA_ARENA_FIX(): capture what the TA decoder has in flight BEFORE the
+  // cursors are rewound -- the polygon header in effect and, when the render
+  // landed mid-strip, the open strip (see the macro doc at the top of the file).
+  const bool arena_fix = TA_ARENA_FIX();
+  bool      carry_param = false;
+  PolyParam carried_mod;
+  u32       carried_clip = 0;
+  Vertex   *carry_src = 0;  // first slot to move to vertices[0]
+  s32       carry_n = 0;    // complete vertices moved (the open strip so far)
+  // TA_CTX_FIX(): the buffer this mark points into is about to be rewound.
+  g_ta_reset_seq++;
+  g_ta_mark.valid = false;
+  g_ta_mark.inits = 0;
+  // While StartRender() renders only the data before a TA_LIST_INIT mark, the
+  // open strip and header in effect belong to the NEW list, which StartRender()
+  // moves itself once this returns -- nothing to carry here.
+  if (arena_fix && !s_ta_ctx_rendering)
+  {
+    // The header the next strip would use: a pending one sits at *curMod,
+    // otherwise the last one consumed is curMod[-1].
+    PolyParam *src = global_regd ? curMod : (curMod > listModes ? curMod - 1 : 0);
+    if (src && src < listModes + TA_MOD_N)
+    {
+      carried_mod  = *src;
+      carried_clip = listTileClip[src - listModes];
+      carry_param  = true;
+    }
+    if (g_ta_strip_open && curVTX >= vertices && curVTX <= vertices + TA_VTX_N)
+    {
+      const Vertex *ptr = curLST->ptr;
+      const s32 k = (s32)(curVTX - ptr);
+      if (!g_ta_full && ptr >= vertices && k >= 0 && k <= TA_CARRY_MAX)
+      {
+        carry_src = (Vertex *)ptr; // whole strip so far + the in-flight slots
+        carry_n   = k;
+      }
+      else
+      {
+        carry_src = curVTX;        // in-flight slots only: the strip restarts
+        carry_n   = 0;
+      }
+    }
+  }
   curVTX = vertices;
   curLST = lists;
   curMod = listModes;
@@ -3086,6 +3573,7 @@ void reset_vtx_state()
   carry_trans_lst = 0;
   rtt_lst_end       = 0;
   g_rtt_keep_cached = RTT_KEEP_LIST();
+  g_scene_log_cached = SCENE_LOG();
   carry_clip_x    = 0;
   carry_clip_y    = 0;
   carry_clip_w    = 0;
@@ -3114,7 +3602,66 @@ void reset_vtx_state()
   // 1bb8c27 tracked nothing per vertex, so legacy takes the "skip tracking" path
   // that FIXED_DEPTH_*() uses; DoRender() supplies the planes for both.
   g_fixed_depth_cached      = !FIXED_DEPTH_OFF() || g_legacy_depth_cached;
-  g_vert_z_clamp            = g_legacy_depth_cached ? 0.001f : 0.0001f;
+  g_vert_z_clamp            = g_legacy_depth_cached ? 0.001f
+                            : (FAR_CLAMP() ? 0.00001f : 0.0001f);
+
+  // TA_ARENA_FIX(): arm the hard stops, then put back what was in flight.
+  g_ta_arena_cached = arena_fix;
+  g_ta_vtx_stop     = arena_fix ? (u32)(vertices + TA_VTX_N - 4) : 0xFFFFFFFFu;
+  g_ta_full         = false;
+  if (arena_fix)
+  {
+    static bool s_arena_armed = false;
+    if (!s_arena_armed)
+    {
+      s_arena_armed = true;
+      printf("[ARENA] ARMED: ta_arena_fix on, vtx=%d strips=%d params=%d "
+             "(a line below only when a guard fires)\n",
+             (int)TA_VTX_N, (int)TA_LST_N, (int)TA_MOD_N);
+      fflush(stdout);
+    }
+    // The header in effect becomes slot 0's pending header: a strip that
+    // continues (or starts) before the next header is drawn with it instead
+    // of with whatever state the previous strip left. A new header simply
+    // overwrites it, which is the normal case.
+    if (carry_param)
+    {
+      listModes[0]    = carried_mod;
+      listTileClip[0] = carried_clip;
+      global_regd     = true;
+    }
+    if (carry_src)
+    {
+      // Move the open strip to the arena start, plus the 4 slots past it: a
+      // 64-byte vertex (or a sprite) whose first half was written before the
+      // render has its position there, and its second half will land at
+      // curVTX[0]. memmove: the source is at or above the destination.
+      s32 slots = carry_n + 4;
+      const s32 room = (s32)((vertices + TA_VTX_N) - carry_src);
+      if (slots > room)
+        slots = room;
+      if (carry_src != vertices && slots > 0)
+        memmove(vertices, carry_src, (size_t)slots * sizeof(Vertex));
+      curVTX = vertices + carry_n;
+      // The carried vertices belong to this frame's depth range and inf scan.
+      for (s32 i = 0; i < carry_n; i++)
+      {
+        const float W = vertices[i].z;
+        if (!(W > 0.0f))
+          g_inf_vtx_seen = true;
+        if (!g_fixed_depth_cached && W > 0.0f)
+        {
+          if (W < vtx_min_Z) vtx_min_Z = W;
+          if (W > vtx_max_Z) vtx_max_Z = W;
+        }
+      }
+      s_arena_carries++;
+      ta_arena_log("RESET MID-STRIP, open strip carried", carry_n);
+    }
+    // The open strip (carried or restarting) ends against a real pointer, not
+    // against the count the previous frame left in lists[0].
+    lists[0].ptr = vertices;
+  }
 }
 
 #define VTX_TFX(x) (x)
@@ -4721,18 +5268,298 @@ static void tev_stage0_alpha_mode(int mode, int tev_op)
     GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST);
     break;
   default:
-    // GX_SetTevOp(GX_DECAL) leaves (ZERO,ZERO,ZERO,RASA); every other op this
-    // renderer puts on stage 0 leaves MODULATE's (ZERO,TEXA,RASA,ZERO).
+    // GX_SetTevOp(GX_DECAL) leaves (ZERO,ZERO,ZERO,RASA), GX_REPLACE (DECAL_FIX)
+    // leaves (ZERO,ZERO,ZERO,TEXA); MODULATE leaves (ZERO,TEXA,RASA,ZERO).
     if (tev_op == GX_DECAL)
       GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_RASA);
+    else if (tev_op == GX_REPLACE)
+      GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
     else
       GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO);
     break;
   }
 }
 
-static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
+// ── CACHE_NORMAL_PLUS helpers (see the macro block at the top of the file) ───
+
+// How many VRAM bytes, from the TCW address, the decoder can read for this
+// texture: codebook and smaller mip levels included, since a game updating
+// those changes what is drawn just as much. Errs large on purpose - a byte too
+// many costs at worst a re-decode when a neighbour is written, a byte too few
+// misses a real update. `w`/`h` are the DECLARED size (before the decode
+// switch rewrites them).
+static INLINE u32 tex_src_span(const PolyParam *mod, u32 w, u32 h, u32 base)
 {
+  const u32  n   = mod->tsp.TexU + 3;          // log2(w): mip table index
+  const bool mip = mod->tcw.NO_PAL.MipMapped;
+  const u32  pf  = mod->tcw.NO_PAL.PixelFmt;
+  if (mip)
+    h = w;                                     // every mip path squares the texture
+  if (mod->tcw.NO_PAL.VQ_Comp)
+    return (mip ? VQMipPoint[n] : 2048u) + (w * h) / 4u;   // codebook + 2bpp indices
+  if (pf == 5)
+    return (mip ? OtherMipPoint[n] / 2u : 0u) + (w * h) / 2u;
+  if (pf == 6)
+    return (mip ? OtherMipPoint[n] : 0u) + w * h;
+  // Stride-selected scan order: rows sit at the source pitch, not at w (pf 5/6
+  // excluded above - those bits are PalSelect on a palettised TCW).
+  if (mod->tcw.NO_PAL.StrideSel && mod->tcw.NO_PAL.ScanOrder)
+  {
+    u32 pitch = stride_fp_pitch(mod, w, h, base);
+    return (pitch > w ? pitch : w) * h * 2u;
+  }
+  // 16bpp twiddled/scan and YUV422 (an FMV's converter pitch is <= w).
+  return (mip ? OtherMipPoint[n] * 2u : 0u) + w * h * 2u;
+}
+
+// True when any 2 KB page of [base, base+span) has been written at or after
+// `epoch`, i.e. since the render that decoded the texture.
+static INLINE bool tex_vram_dirty(u32 base, u32 span, u32 epoch)
+{
+  u32 last = base + span - 1;
+  if (last >= VRAM_SIZE)
+    last = VRAM_SIZE - 1;          // the decoders do not wrap either
+  const u32 pfirst = base >> VRAM_WPAGE_SHIFT;
+  const u32 plast  = last >> VRAM_WPAGE_SHIFT;
+  for (u32 c = base >> VRAM_WCOARSE_SHIFT; c <= (last >> VRAM_WCOARSE_SHIFT); c++)
+  {
+    if (vram_wstamp_coarse[c] < epoch)
+      continue;                    // nothing in these 64 KB since the decode
+    u32 p0 = c << (VRAM_WCOARSE_SHIFT - VRAM_WPAGE_SHIFT);
+    u32 p1 = p0 + (1u << (VRAM_WCOARSE_SHIFT - VRAM_WPAGE_SHIFT)) - 1;
+    if (p0 < pfirst) p0 = pfirst;
+    if (p1 > plast)  p1 = plast;
+    for (u32 p = p0; p <= p1; p++)
+      if (vram_wstamp[p] >= epoch)
+        return true;
+  }
+  return false;
+}
+
+// 8 words spread across the source span: the backstop for SH4 stores into the
+// direct-mapped 64-bit area, which no stamp sees. Probe 0 is the first word,
+// so this sees everything NORMAL's sentinel saw, and seven more places.
+static INLINE u32 tex_src_fingerprint(u32 base, u32 span)
+{
+  u32 step = span >> 3;
+  u32 fp   = span;
+  for (u32 i = 0; i < 8u; i++)
+    fp = fp * 31u + *(u32*)&params.vram[(base + step * i) & (VRAM_MASK & ~3u)];
+  return fp;
+}
+
+// DEBUG_MESSAGE() audit only: every word of the source. A HIT whose hash moved
+// is a write that both the stamps and the fingerprint missed - the [TEXC]
+// line's stale= count, and the number that says whether this mode is airtight
+// for a given game. Never run with DEBUG MESSAGE off: it reads the whole span.
+static u32 tex_src_hash(u32 base, u32 span)
+{
+  u32 end = base + span;
+  if (end > VRAM_SIZE)
+    end = VRAM_SIZE;
+  u32 h = span | 1u;               // never 0: 0 means "not audited"
+  for (u32 a = base & ~3u; a + 4u <= end; a += 4u)
+    h = h * 31u + *(u32*)&params.vram[a];
+  return h ? h : 1u;
+}
+
+// One PVR palette RAM entry -> GX TLUT entry, per PAL_RAM_CTRL format
+// (0=ARGB1555 1=RGB565 2=ARGB4444 3=ARGB8888).
+static INLINE u16 pal_to_tlut(u32 pe, u32 pal_fmt)
+{
+  switch (pal_fmt)
+  {
+    case 1:  return (u16)(pe & 0xFFFF);                      // RGB565  -> RGB565
+    case 2:  return ABGR4444((u16)(pe & 0xFFFF));            // ARGB4444-> RGB5A3
+    case 3:  {                                               // ARGB8888-> RGB5A3
+      u8 a=(pe>>24)&0xFF, r=(pe>>16)&0xFF, g=(pe>>8)&0xFF, b=pe&0xFF;
+      return (u16)(((a>>5)<<12)|((r>>4)<<8)|((g>>4)<<4)|(b>>4));
+    }
+    default: return ABGR1555((u16)(pe & 0xFFFF));            // ARGB1555-> RGB5A3
+  }
+}
+
+// TLUT_FIX(): the whole PVR palette RAM (1024 entries) in GX TLUT format. Bank
+// b = entries 16b..16b+15 = exactly one 32-byte cache line. A bank is
+// converted the first time a render binds it and is then left alone for the
+// rest of that render, so every GX_LoadTlut queued during a render reads bytes
+// that cannot change before the GP gets to them. The next rewrite happens in
+// the next DoRender(), which opens after gx_sync_pending() / the previous
+// render's closing GX_DrawDone() let the GP finish. Unchanged banks are not
+// rewritten at all.
+static u16 ATTRIBUTE_ALIGN(32) s_tlut_mirror[1024];
+static u32 s_tlut_mirror_epoch[64];   // vram_wepoch the bank was last converted in
+static bool g_tlut_fix_cached = false; // TLUT_FIX(), read once per render in DoRender()
+static bool g_pal_stride_fix_cached = true; // PAL_STRIDE_FIX(), read once per render in DoRender()
+
+static u16 *tlut_mirror_get(u32 pal_base, u32 n_entries, u32 pal_fmt)
+{
+  const u32 b1 = (pal_base + n_entries) >> 4;
+  for (u32 b = pal_base >> 4; b < b1; b++)
+  {
+    if (s_tlut_mirror_epoch[b] == vram_wepoch)
+      continue;
+    // First conversion ever: the zeros already there were never flushed.
+    bool changed = (s_tlut_mirror_epoch[b] == 0);
+    s_tlut_mirror_epoch[b] = vram_wepoch;
+    const u32 *src = PALETTE_RAM + (b << 4);
+    u16 *dst = &s_tlut_mirror[b << 4];
+    for (u32 i = 0; i < 16; i++)
+    {
+      u16 px = pal_to_tlut(src[i], pal_fmt);
+      if (dst[i] != px) { dst[i] = px; changed = true; }
+    }
+    if (changed)
+      DCFlushRange(dst, 32);
+  }
+  return &s_tlut_mirror[pal_base];
+}
+
+// ── [P4] palette-texture (4BPP / 8BPP) decode census ────────────────────────
+// TEMPORARY (2026-11-13), now OFF (if(0) in p4_render_tick(), p4_bind(),
+// p4_decoded() and InitRenderer's ARMED line) -- safe to re-enable: flip all four
+// to if(1). Super Puzzle Fighter: 4bpp=i4_stub is full speed, but
+// 4bpp=4bpp_optimized / ci4_fast / ci4 collapse the FPS. i4_stub decodes
+// NOTHING (it only sets FMT = GX_TF_I4), so any real decoder pays its full
+// w*h loop on every cache MISS: the question was how often it misses, and why.
+// ANSWERED (one capture each, i4_stub vs ci4_fast, tex_cache=very_fast): ONE
+// texture, 5D4000 256x256 4bpp palette bank 61, mip=0, 104 binds per render, 0%
+// cached, every miss why=stride, redec on all but the first per render. Bank 61
+// = 111101b sets PalSelect bits 4/5 = TCW bits 25/26, which stride_dyn read as
+// StrideSel+ScanOrder. i4_stub 10 us/decode, ci4_fast 1.3 ms/decode -> 6.9 FPS.
+// The mipmap/sentinel suspect below was NOT it (mip=0 adv=0). -> PAL_STRIDE_FIX().
+// Original suspect (from reading, still unproven for other games): a MIPMAPPED
+// 4bpp texture advances tex_addr by OtherMipPoint inside the decoder, so under
+// tex_cache=fast/normal the sentinel is stomped at the advanced address while
+// the validity test reads the original one -> a re-decode on EVERY draw.
+//
+// Per window (every P4_WINDOW renders, only when a palette texture was bound):
+//   [P4] 4bpp|8bpp p<tex_cache> 4bpp=N 8bpp=N Nr binds=N dec=N (hit%) per-render
+//        mip=N      decodes of mipmapped textures
+//        adv=N      decodes where tex_addr was advanced past the declared one
+//                   (sentinel lands somewhere the validity test never looks)
+//        redec=N    decodes of an address ALREADY decoded earlier in the SAME
+//                   render (= the cache is not holding at all)
+//        miss: new/sent/shape/dirty/stride   why each decode happened
+//        ms=A max=B texels=K banks=N sz[8..1024]=...   decode time + sizes
+//        all: binds/dec/ms of EVERY texture format, for scale
+//   [P4D] one line per decode (first P4_DETAIL per kind, then every 100th)
+#define P4_WINDOW 60
+#define P4_DETAIL 40
+struct P4Kind
+{
+  u32 binds, dec, mip, adv, redec;
+  u32 m_new, m_sent, m_shape, m_dirty, m_stride;
+  u32 wh[8];                 // decodes by width 8,16,...,1024
+  u64 ticks, tmax, texels;
+  u64 banks;                 // PalSelect (4bpp) or PalSelect>>4 (8bpp) bitmap
+  u32 detail;                // [P4D] lines printed so far (never reset)
+  u32 dec_total;             // decodes since boot (drives the every-100th rule)
+};
+static P4Kind s_p4[2];       // 0 = 4BPP (PixelFmt 5), 1 = 8BPP (PixelFmt 6)
+static u32 s_p4_seen[128];   // orig addr | 1 | kind<<1 decoded THIS render (0 = empty)
+static u32 s_p4_renders = 0;
+static u64 s_p4_all_t0 = 0;  // s_tet_dec_t at window start
+static u32 s_p4_all_d0 = 0, s_p4_all_b0 = 0;
+
+static void p4_render_tick()
+{
+  if (0) // OFF (2026-11-13): answered, see the [P4] header above
+  {
+    memset(s_p4_seen, 0, sizeof(s_p4_seen));
+    if (++s_p4_renders < P4_WINDOW) return;
+    s_p4_renders = 0;
+    for (int k = 0; k < 2; k++)
+    {
+      P4Kind &s = s_p4[k];
+      if (s.binds)
+      {
+        u32 nb = 0;
+        for (u32 i = 0; i < 64; i++) if ((s.banks >> i) & 1u) nb++;
+        printf("[P4] %s p%d 4bpp=%d 8bpp=%d %ur binds=%u dec=%u (%u%% cached, %u/render) "
+               "mip=%u adv=%u redec=%u miss: new=%u sent=%u shape=%u dirty=%u stride=%u | "
+               "ms=%.2f max=%.2f texels=%u banks=%u sz[8..1024]=%u,%u,%u,%u,%u,%u,%u,%u | "
+               "all: binds=%u dec=%u ms=%.2f\n",
+               k ? "8bpp" : "4bpp", get_texture_cache_preset(), get_4bpp_preset(), get_8bpp_preset(),
+               (unsigned)P4_WINDOW, (unsigned)s.binds, (unsigned)s.dec,
+               (unsigned)(s.binds >= s.dec ? (100u * (s.binds - s.dec)) / s.binds : 0u),
+               (unsigned)(s.dec / P4_WINDOW),
+               (unsigned)s.mip, (unsigned)s.adv, (unsigned)s.redec,
+               (unsigned)s.m_new, (unsigned)s.m_sent, (unsigned)s.m_shape,
+               (unsigned)s.m_dirty, (unsigned)s.m_stride,
+               (double)ticks_to_microsecs(s.ticks) / 1000.0,
+               (double)ticks_to_microsecs(s.tmax) / 1000.0,
+               (unsigned)s.texels, (unsigned)nb,
+               (unsigned)s.wh[0], (unsigned)s.wh[1], (unsigned)s.wh[2], (unsigned)s.wh[3],
+               (unsigned)s.wh[4], (unsigned)s.wh[5], (unsigned)s.wh[6], (unsigned)s.wh[7],
+               (unsigned)(s_tet_binds - s_p4_all_b0), (unsigned)(s_tet_dec - s_p4_all_d0),
+               (double)ticks_to_microsecs(s_tet_dec_t - s_p4_all_t0) / 1000.0);
+        fflush(stdout); // log is freopen'd to SD; without this the tail is lost
+      }
+      const u32 keep_detail = s.detail, keep_total = s.dec_total;
+      memset(&s, 0, sizeof(s));
+      s.detail = keep_detail; s.dec_total = keep_total;
+    }
+    s_p4_all_t0 = s_tet_dec_t; s_p4_all_d0 = s_tet_dec; s_p4_all_b0 = s_tet_binds;
+  }
+}
+
+// One bind of a palette texture (hit or miss). k: 0 = 4BPP, 1 = 8BPP.
+static INLINE void p4_bind(int k)
+{
+  if (0) s_p4[k].binds++; // OFF with the rest of [P4]
+}
+
+// One decode (cache miss) of a palette texture, after it finished.
+//   why: 0 new, 1 sentinel gone, 2 shape, 3 dirty, 4 stride
+static void p4_decoded(int k, u32 orig_addr, u32 adv_addr, u32 w, u32 h, bool mip,
+                       u32 bank, u32 pal_fmt, u32 why, u64 dt)
+{
+  if (0) // OFF with the rest of [P4]
+  {
+    P4Kind &s = s_p4[k];
+    const bool adv = (adv_addr != orig_addr);
+
+    // Already decoded earlier in THIS render? (open-addressed, linear probe.)
+    bool redec = false;
+    const u32 key = orig_addr | 1u | ((u32)k << 1);
+    u32 slot = ((orig_addr >> 3) * 2654435761u) >> 25; // top 7 bits -> 0..127
+    for (u32 n = 0; n < 128; n++, slot = (slot + 1) & 127u)
+    {
+      if (s_p4_seen[slot] == key) { redec = true; break; }
+      if (s_p4_seen[slot] == 0)   { s_p4_seen[slot] = key; break; }
+    }
+
+    s.dec++; s.dec_total++;
+    if (mip)   s.mip++;
+    if (adv)   s.adv++;
+    if (redec) s.redec++;
+    switch (why) { case 0: s.m_new++; break; case 1: s.m_sent++; break;
+                   case 2: s.m_shape++; break; case 3: s.m_dirty++; break;
+                   default: s.m_stride++; break; }
+    u32 wi = 0;
+    for (u32 t = w >> 3; t > 1 && wi < 7; t >>= 1) wi++;
+    s.wh[wi]++;
+    s.ticks += dt; if (dt > s.tmax) s.tmax = dt;
+    s.texels += (u64)w * h;
+    s.banks |= 1ull << (bank & 63u);
+
+    if (s.detail < P4_DETAIL || (s.dec_total % 100u) == 0)
+    {
+      s.detail++;
+      printf("[P4D] %s addr=%06X%s %ux%u mip=%d bank=%u palfmt=%u why=%s redec=%d us=%u\n",
+             k ? "8bpp" : "4bpp", (unsigned)orig_addr,
+             adv ? "(adv)" : "", (unsigned)w, (unsigned)h, (int)mip, (unsigned)bank,
+             (unsigned)pal_fmt,
+             why == 0 ? "new" : why == 1 ? "sent" : why == 2 ? "shape" : why == 3 ? "dirty" : "stride",
+             (int)redec, (unsigned)ticks_to_microsecs(dt));
+    }
+  }
+}
+
+static void SetTextureParams(PolyParam *mod, bool caller_sets_op)
+{
+  s_tet_binds++; // [TET] binds per pass vs decodes per pass = cache hit rate
   // STRIP_DEDUP() mode 2: this strip asks for exactly what is already loaded.
   // Everything below derives from tsp/tcw alone, so a match means there is
   // nothing left to compute -- TEXMAP0, TLUT0, stage 0's op and s_tex_is_yuv_tev
@@ -4760,10 +5587,11 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
   s_texbind_tcw   = mod->tcw.full;
   s_texbind_valid = true;
 
-  // decal_alpha_fix off: keep the original unconditional GX_MODULATE here so this
-  // path costs exactly what it did before the fix existed. On: the caller sets
-  // TEVSTAGE0's op itself based on TSP.ShadInstr right after this returns.
-  if (!decal_alpha_fix)
+  // caller_sets_op = decal_alpha_fix || decal_fix. Both off: keep the original
+  // unconditional GX_MODULATE here so this path costs exactly what it did before
+  // either fix existed. On: the caller sets TEVSTAGE0's op itself based on
+  // TSP.ShadInstr right after this returns.
+  if (!caller_sets_op)
     GX_SetTevOp(GX_TEVSTAGE0, GX_MODULATE);
 
   u32 tex_addr = (mod->tcw.NO_PAL.TexAddr << 3) & VRAM_MASK;
@@ -4774,9 +5602,15 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
   // Declare all variables needed by section 1 upfront.
   bool is_vq = mod->tcw.NO_PAL.VQ_Comp;
   // Stride-selected scan-order surface: decodes 512 px wide and is redrawn by
-  // the game. Same test VERY_FAST and QUALITY use, deliberately without a
-  // PixelFmt exclusion so PLUS treats exactly the same set of textures they do.
+  // the game. Every cache preset refuses to (or, PLUS, only conditionally will)
+  // cache one, so this one bool decides "re-decode on every bind".
+  // PAL_STRIDE_FIX(): a palettised TCW (PixelFmt 5/6) has no such bits - 25/26
+  // are PalSelect bits 4/5 - so palette banks 48-63 were never cached at all.
+  // Off = the legacy test verbatim, PixelFmt ignored.
   bool stride_dyn = mod->tcw.NO_PAL.StrideSel && mod->tcw.NO_PAL.ScanOrder;
+  if (g_pal_stride_fix_cached
+      && (mod->tcw.NO_PAL.PixelFmt == 5 || mod->tcw.NO_PAL.PixelFmt == 6))
+    stride_dyn = false;
   u32 FMT    = GX_TF_RGB565;
   u32 texVQ  = 0;
   u8 *vq_codebook;
@@ -4819,8 +5653,9 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
     // moves the stride to Plannar's source pitch, so the DESTINATION is the
     // declared w x h and 512 would only over-reserve. The slot must still be
     // 512-wide for every other mode, where norm_text() does rewrite w.
+    // CACHE_NORMAL_PLUS takes the same fix: its arena is just as persistent.
     u32 eff_w = w;
-    if (CACHE_VERY_FAST_PLUS() && w < 512 && !STRIDE_TEXCTL()
+    if ((CACHE_VERY_FAST_PLUS() || CACHE_NORMAL_PLUS()) && w < 512 && !STRIDE_TEXCTL()
         && mod->tcw.NO_PAL.StrideSel && mod->tcw.NO_PAL.ScanOrder
         && mod->tcw.NO_PAL.PixelFmt != 5 && mod->tcw.NO_PAL.PixelFmt != 6)
       eff_w = 512;
@@ -4912,6 +5747,14 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
   u32 *pixel_buf   = nullptr;
   TextureCacheDesc *pbuff = nullptr;
   bool already_decoded_this_frame = false;
+
+  // CACHE_NORMAL_PLUS: the VRAM range this texture is decoded from, taken
+  // while w/h are still the declared size. 0 (and unused) under every other
+  // preset. np_dirty / np_fpmiss only feed the miss attribution.
+  const bool np      = CACHE_NORMAL_PLUS();
+  const u32  np_span = np ? tex_src_span(mod, w, h, orig_tex_addr) : 0u;
+  bool np_dirty  = false;
+  bool np_fpmiss = false;
 
   if (CACHE_VERY_FAST() || plus_skimp)
   {
@@ -5043,11 +5886,17 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
   // previous load, making two palettized textures drawn back-to-back
   // intermittently share the second palette. 16 slots (512B each, 8KB total)
   // keeps every buffer untouched long enough for the FIFO to drain.
+  // ...as long as the CPU never gets more than 16 palette changes ahead of the
+  // GP, which stops holding once a game is no longer CPU-bound (SF3 3rd Strike
+  // under normal_plus: characters flicker through other draws' colours).
+  // TLUT_FIX() replaces the ring with tlut_mirror_get(); the ring is the OFF path.
   #define TLUT_RING_SLOTS 16
   static u16 ATTRIBUTE_ALIGN(32) s_tlut_ring[TLUT_RING_SLOTS][256];
   static u32 s_tlut_ring_idx = 0;
 
   u32 pixel_fmt = mod->tcw.NO_PAL.PixelFmt;
+  const int p4_k = (pixel_fmt == 5) ? 0 : (pixel_fmt == 6) ? 1 : -1; // [P4] census kind
+  if (p4_k >= 0) p4_bind(p4_k);
   // Only the CI4/CI8 presets sample through a GX TLUT. Every other 4/8BPP
   // preset (I4/I8 stubs, OPTIMIZED, RGB565 full-decode) bakes the palette
   // into the pixel data, so converting + flushing + GX_LoadTlut'ing here on
@@ -5084,7 +5933,21 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
     // the TLUT unconditionally on every textured-and-palettized draw.
     bool need_reupload = true;
     static u32 s_last_tlut_checksum = 0xFFFFFFFFu;
-    if (JOJO_FIX())
+    static u32 s_tlut_last_key   = 0;
+    static u32 s_tlut_last_epoch = 0;
+    if (g_tlut_fix_cached)
+    {
+      // TLUT_FIX(): the mirror cannot change inside a render, so binding the
+      // palette TLUT0 was last loaded with, in this same render, has nothing
+      // to load. Stands in for the JOJO_FIX checksum below without walking
+      // up to 256 entries on every bind.
+      const u32 key = pal_base | (n_entries << 12) | (pal_fmt << 24);
+      need_reupload = !(s_tlut_last_epoch == vram_wepoch && s_tlut_last_key == key);
+      s_tlut_last_epoch = vram_wepoch;
+      s_tlut_last_key   = key;
+      s_last_tlut_checksum = 0xFFFFFFFFu; // JOJO's record no longer describes TLUT0
+    }
+    else if (JOJO_FIX())
     {
       u32 checksum = pal_fmt ^ (n_entries << 16) ^ pal_base;
       for (u32 i = 0; i < n_entries; i++)
@@ -5095,31 +5958,22 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
 
     if (need_reupload)
     {
-      // Each 256-entry row is 512 bytes, a multiple of 32, so every slot in
-      // the 32-byte-aligned ring is itself 32-byte aligned (required by both
-      // DCFlushRange and GX_InitTlutObj).
-      u16 *tlut = s_tlut_ring[s_tlut_ring_idx];
-      s_tlut_ring_idx = (s_tlut_ring_idx + 1) & (TLUT_RING_SLOTS - 1);
-
-      for (u32 i = 0; i < n_entries; i++)
+      u16 *tlut;
+      if (g_tlut_fix_cached)
+        tlut = tlut_mirror_get(pal_base, n_entries, pal_fmt);
+      else
       {
-        u32 pe = pal[i];
-        u16 px;
-        switch (pal_fmt)
-        {
-          case 1:  px = (u16)(pe & 0xFFFF); break;                   // RGB565  -> RGB565
-          case 2:  px = ABGR4444((u16)(pe & 0xFFFF)); break;         // ARGB4444-> RGB5A3
-          case 3:  {                                                  // ARGB8888-> RGB5A3
-            u8 a=(pe>>24)&0xFF, r=(pe>>16)&0xFF, g=(pe>>8)&0xFF, b=pe&0xFF;
-            px = (u16)(((a>>5)<<12)|((r>>4)<<8)|((g>>4)<<4)|(b>>4));
-            break;
-          }
-          default: px = ABGR1555((u16)(pe & 0xFFFF)); break;         // ARGB1555-> RGB5A3
-        }
-        tlut[i] = px;
-      }
+        // Each 256-entry row is 512 bytes, a multiple of 32, so every slot in
+        // the 32-byte-aligned ring is itself 32-byte aligned (required by both
+        // DCFlushRange and GX_InitTlutObj).
+        tlut = s_tlut_ring[s_tlut_ring_idx];
+        s_tlut_ring_idx = (s_tlut_ring_idx + 1) & (TLUT_RING_SLOTS - 1);
 
-      DCFlushRange(tlut, n_entries * sizeof(u16));
+        for (u32 i = 0; i < n_entries; i++)
+          tlut[i] = pal_to_tlut(pal[i], pal_fmt);
+
+        DCFlushRange(tlut, n_entries * sizeof(u16));
+      }
       GXTlutObj tlut_obj;
       GX_InitTlutObj(&tlut_obj, tlut, gx_tlut_fmt, (u16)n_entries);
       GX_LoadTlut(&tlut_obj, GX_TLUT0);
@@ -5212,13 +6066,38 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
   }
   else if (CACHE_NORMAL_FAMILY())
   {
+    if (np)
+    {
+      // CACHE_NORMAL_PLUS: same slot and shape test as NORMAL (VQ included,
+      // which NORMAL skips), then the content test - at most once per texture
+      // per render, since nothing can write VRAM while a render decodes:
+      // page stamps first (every hooked write path, one or two loads when
+      // nothing moved), then the 8-probe fingerprint for SH4 stores straight
+      // into the 64-bit area. No sentinel is read or written.
+      cache_valid = (pbuff->addr == tex_addr)
+                  && (pbuff->shape_key == tex_shape_key(mod, pixel_fmt));
+      if (cache_valid && pbuff->wcheck != vram_wepoch)
+      {
+        np_dirty  = tex_vram_dirty(orig_tex_addr, np_span, pbuff->wepoch);
+        np_fpmiss = !np_dirty
+                  && pbuff->vq_codebook_w0 != tex_src_fingerprint(orig_tex_addr, np_span);
+        cache_valid = !np_dirty && !np_fpmiss;
+        if (cache_valid)
+        {
+          pbuff->wcheck = vram_wepoch;
+          if (DEBUG_MESSAGE() && pbuff->waudit
+              && pbuff->waudit != tex_src_hash(orig_tex_addr, np_span))
+            g_texc_stale++; // measured, deliberately NOT acted on - see tex_src_hash()
+        }
+      }
+    }
     // VQ: the codebook lives at tex_addr itself, so the VERY_FAST trick of
     // stomping tex_addr with the sentinel would corrupt codebook entry 0,
     // and watching only the codebook misses index-only updates (animated
     // VQ textures reusing the same palette). Use the same non-destructive
     // codebook+index fingerprint as below instead — a couple of extra word
     // reads, still O(1), no VRAM writes for VQ.
-    if (is_vq)
+    else if (is_vq)
     {
       u32 idx_addr = (orig_tex_addr + 2048) & VRAM_MASK;
       if (mod->tcw.NO_PAL.MipMapped)
@@ -5275,7 +6154,7 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
       u32 *ptex = (u32*)&params.vram[orig_tex_addr];
       cache_valid = (*ptex == 0xDEADBEEF)
                    && (pbuff->addr == orig_tex_addr)
-                   && !(mod->tcw.NO_PAL.StrideSel && mod->tcw.NO_PAL.ScanOrder);
+                   && !stride_dyn; // same test, PAL_STRIDE_FIX() applied
     }
   }
   else if (CACHE_EXTRA())
@@ -5296,7 +6175,7 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
       u32 *ptex = (u32*)&params.vram[orig_tex_addr];
       cache_valid = (*ptex == 0xDEADBEEF)
                    && (pbuff->addr == orig_tex_addr)
-                   && !(mod->tcw.NO_PAL.StrideSel && mod->tcw.NO_PAL.ScanOrder);
+                   && !stride_dyn; // same test, PAL_STRIDE_FIX() applied
     }
   }
   // CACHE_EXTRA_DEBUG: cache_valid stays false, always re-decode.
@@ -5313,6 +6192,16 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
     // or a new opponent faults in a whole working set at once, while the frames
     // either side of it decode nothing at all and look perfectly healthy.
     FP_T0(_fp_tex0);
+    const u64 _tet_dec0 = TET_TICKS(); // [TET] decode time + count, see s_tet_dec
+    // [P4] why this is a miss (same attribution as the [TEXC] block below, but
+    // always on and taken BEFORE pbuff->addr is overwritten further down).
+    u32 p4_why = 0;
+    if (p4_k >= 0)
+      p4_why = stride_dyn ? 4u
+             : (pbuff->addr != tex_addr && pbuff->addr != orig_tex_addr) ? 0u
+             : np_dirty ? 3u
+             : (np_fpmiss || (!np && !is_vq && *ptex_skmp != 0xDEADBEEF)) ? 1u
+             : 2u;
     if (DEBUG_MESSAGE())
     {
       g_texc_decodes++; // see tex_frame_reset()
@@ -5320,7 +6209,9 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
       if (stride_dyn)                                  g_texc_m_stride++;
       else if (pbuff->addr != tex_addr && pbuff->addr != orig_tex_addr)
                                                        g_texc_m_new++;
-      else if (!is_vq && *ptex_skmp != 0xDEADBEEF)     g_texc_m_sent++;
+      else if (np_dirty)                               g_texc_m_dirty++;
+      else if (np_fpmiss)                              g_texc_m_sent++; // NORMAL_PLUS: changed, seen by content
+      else if (!np && !is_vq && *ptex_skmp != 0xDEADBEEF) g_texc_m_sent++;
       else                                             g_texc_m_shape++;
     }
     u32 *dst = dst_base;
@@ -5349,6 +6240,17 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
       // height here — the decode switch below is what rewrites w/h.
       if (CACHE_VERY_FAST_PLUS() && stride_dyn)
         pbuff->vq_codebook_w0 = stride_fingerprint(orig_tex_addr, h, stride_fp_pitch(mod, w, h, orig_tex_addr));
+    }
+    // CACHE_NORMAL_PLUS: the shape for every format (VQ too), the content
+    // fingerprint in place of the VQ one, and the render epoch the page stamps
+    // will be compared against. Taken before the decode runs, which is safe:
+    // nothing writes VRAM until this render is over.
+    if (np)
+    {
+      pbuff->shape_key      = tex_shape_key(mod, pixel_fmt);
+      pbuff->vq_codebook_w0 = tex_src_fingerprint(orig_tex_addr, np_span);
+      pbuff->wepoch = pbuff->wcheck = vram_wepoch;
+      pbuff->waudit = DEBUG_MESSAGE() ? tex_src_hash(orig_tex_addr, np_span) : 0u;
     }
 
     if(DEBUG_MESSAGE()) {
@@ -6336,6 +7238,12 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
         *ptex_fast = 0xDEADBEEF;
       }
     }
+    else if (np)
+    {
+      // CACHE_NORMAL_PLUS writes no sentinel: page stamps + fingerprint do its
+      // job, and a re-decode triggered by a neighbouring tile would otherwise
+      // decode the sentinel itself as two garbage texels.
+    }
     else if (!is_vq)
     {
       u32 *ptex = (u32*)&params.vram[orig_tex_addr];
@@ -6358,6 +7266,12 @@ static void SetTextureParams(PolyParam *mod, bool decal_alpha_fix)
 
     FP_ACC(tex, _fp_tex0);
     FP_BUMP(n_tex);
+    s_tet_dec_t += TET_TICKS() - _tet_dec0;
+    s_tet_dec++;
+    if (p4_k >= 0) // [P4] tex_addr here is the ADVANCED one for a mipmapped texture
+      p4_decoded(p4_k, orig_tex_addr, tex_addr, w, h, mod->tcw.NO_PAL.MipMapped != 0,
+                 p4_k ? (u32)(mod->tcw.PAL.PalSelect >> 4) : (u32)mod->tcw.PAL.PalSelect,
+                 PAL_RAM_CTRL & 3, p4_why, TET_TICKS() - _tet_dec0);
   }
 
   // TEX_CLAMP_FIX(): Clamp/Flip are per-POLYGON TSP bits, but the GXTexObj keeps
@@ -6849,9 +7763,17 @@ static bool s_cmp_active = false; // a composed frame is started and unpresented
 static u32  s_cmp_base   = 0;     // FB_W_SOF1 of that frame's first pass
 static u32  s_cmp_passes = 0;     // partial passes accumulated into it
 static bool s_cmp_skip   = false; // frameskip verdict, taken once for the FRAME
-// Union of the destination rects accumulated so far (DC framebuffer pixels),
-// plus the summed pass areas the "frame is covered" test uses.
-static s32  s_cmp_cov_x0 = 0, s_cmp_cov_y0 = 0, s_cmp_cov_x1 = -1, s_cmp_cov_y1 = -1;
+// Destination rects accumulated into the frame so far (DC framebuffer pixels),
+// kept INDIVIDUALLY rather than as one bounding box: with a box, a 4-way
+// split's fourth quadrant "overlaps" the box of the first three (already the
+// whole screen) and the frame was flipped three-quarters drawn — the 3P/4P
+// flicker (Magforce Racing, South Park Rally; same finding as the unmerged
+// quake3-splitscreen branch, aaaf03c). A frame with more passes than
+// CMP_MAX_RECTS stops recording and relies on the coverage test and the
+// vblank backstop. Plus the summed pass areas the "frame is covered" test uses.
+#define CMP_MAX_RECTS 8
+static s32  s_cmp_rc[CMP_MAX_RECTS][4]; // x0, y0, x1, y1 (inclusive)
+static u32  s_cmp_rc_n = 0;
 static u32  s_cmp_cov_area = 0;
 // Pass count as of the previous vblank, so the vblank backstop can tell a frame
 // the game has finished adding to from one it is still building. 0xFFFFFFFF =
@@ -7022,6 +7944,37 @@ static bool split_pass_window(u32 *ox0, u32 *oy0, u32 *ox1, u32 *oy1, u32 *oshif
   return clipped || shift != 0;
 }
 
+// Does this partial pass land on ground the frame in progress already covered
+// — i.e. is it the NEXT frame's first viewport, so the current one is finished?
+// Only a real overlap counts: more than a quarter of the pass's own area.
+// Neighbouring viewports whose inclusive clips share their boundary line
+// overlap by a sliver, and that sliver is not a new frame. Magforce Racing 2P
+// (2026-11-11 [VPS] log): top pass YCLIP 0..255, bottom pass YCLIP 255..543,
+// same FB_W_SOF1 — the old any-overlap test saw row 255 twice and presented
+// every pass on its own (cmp=1/1 on every pass), i.e. exactly the alternating
+// top-only / bottom-only flicker this mode exists to remove. The next frame's
+// first viewport repeats an earlier pass's band, so it still overlaps ~100%.
+// Measured against each recorded rect (s_cmp_rc), summed — never against their
+// bounding box, which swallows a 4-way split's last quadrant.
+static bool split_pass_overlaps_frame(s32 x0, s32 y0, s32 x1, s32 y1)
+{
+  if (!s_cmp_active)
+    return false;
+  u32 inter = 0;
+  for (u32 i = 0; i < s_cmp_rc_n; i++)
+  {
+    const s32 *r = s_cmp_rc[i];
+    const s32 ix0 = x0 > r[0] ? x0 : r[0];
+    const s32 iy0 = y0 > r[1] ? y0 : r[1];
+    const s32 ix1 = x1 < r[2] ? x1 : r[2];
+    const s32 iy1 = y1 < r[3] ? y1 : r[3];
+    if (ix1 >= ix0 && iy1 >= iy0)
+      inter += (u32)(ix1 - ix0 + 1) * (u32)(iy1 - iy0 + 1);
+  }
+  const u32 area = (u32)(x1 - x0 + 1) * (u32)(y1 - y0 + 1);
+  return inter * 4 > area;
+}
+
 // Put the assembled frame on screen. This is DoRender()'s display tail with the
 // drawing removed: every pass of the frame already went through DoRender, and
 // what they left in the EFB is the finished picture.
@@ -7033,8 +7986,7 @@ static void split_compose_present()
   const bool drawn = (s_cmp_passes != 0) && !s_cmp_skip;
   s_cmp_active = false;
   s_cmp_passes = 0;
-  s_cmp_cov_x0 = 0; s_cmp_cov_y0 = 0;
-  s_cmp_cov_x1 = -1; s_cmp_cov_y1 = -1;
+  s_cmp_rc_n = 0;
   s_cmp_cov_area = 0;
   s_cmp_vb_passes = 0xFFFFFFFFu;
   if (!drawn)
@@ -7047,6 +7999,9 @@ static void split_compose_present()
   split_open_scissor();
 
   const bool async_render = ASYNC_RENDER();
+  const bool vflip = VBL_FLIP_FIX(); // flip at the vblank, not now (see the macro)
+  if (vflip && ((s_gx_pending && s_gx_pending_vf) || s_vf_pending))
+    s_toyr_vrep++; // [TOYR]: a frame of this vblank is replaced before it was shown
   if (!async_render)
     fp_GX_DrawDone();
 
@@ -7057,17 +8012,27 @@ static void split_compose_present()
     GX_SetDrawDone();
     s_gx_pending = true;
     s_gx_pending_fb = fb;
-    fb ^= 1;
+    s_gx_pending_vf = vflip;
+    if (!vflip)
+      fb ^= 1;
   }
   else
   {
     fp_GX_DrawDone(); // wait for the copy before the CPU draws the FPS text
     DrawXfbFpsText(frameBuffer[fb]);
-    VIDEO_SetNextFramebuffer(frameBuffer[fb]);
-    VIDEO_Flush();
+    if (vflip)
+      s_vf_pending = true;   // VBlank() flips it
+    else
+    {
+      s_vf_pending = false;
+      VIDEO_SetNextFramebuffer(frameBuffer[fb]);
+      VIDEO_Flush();
+    }
   }
 
   s_did_3d_render = true;
+  s_vbl_3d_present = true; // VBL_FB_FIX(): this vblank must not blit VRAM over it
+  s_toyr_cmp++;
   // Stamp the frame's ORIGIN, not FB_W_SOF1: the last pass may have been
   // writing partway down the framebuffer, and VBlank() looks for the marker at
   // the scanout origin.
@@ -8024,6 +8989,10 @@ static void rtt_copy_efb_to_vram()
         *(u32 *)&params.vram[(line + x * 2) & VRAM_MASK] = ((u32)p1 << 16) | p0;
       }
     }
+    // CACHE_NORMAL_PLUS: a texture sampling this target must re-decode next
+    // render. Stamped with this render's epoch, i.e. newer than anything the
+    // render decoded.
+    vram_wmark_range(base, (s_rtt_h - 1) * stride + s_rtt_w * 2);
 #if RTT_DEBUG_LOG
     if (rtt_probe)
     {
@@ -8073,7 +9042,24 @@ void DoRender()
   // ASYNC_RENDER(): wait for the previous queued frame and apply its deferred
   // VIDEO flip before anything else — texture decode below re-writes bump
   // slots the GPU may still be sampling. No-op when nothing is pending.
-  gx_sync_pending();
+  // VBL_FLIP_FIX(): wait only -- a frame queued for the vblank stays queued.
+  gx_sync_for_render();
+
+  // CACHE_NORMAL_PLUS: one epoch per render - the guest cannot write VRAM while
+  // this render decodes, so every write between two renders shares a stamp.
+  // Tracking only runs under this preset; when it switches on, writes made
+  // before it were never stamped, so nothing cached across that gap is trusted.
+  {
+    const bool track = CACHE_NORMAL_PLUS();
+    if (track && !vram_wtrack)
+      fast_cache_reset();
+    vram_wtrack = track;
+    vram_wepoch++;
+  }
+  // TLUT_FIX(): read once per render, never mid-render - the palette mirror's
+  // "unchanged inside a render" promise is tied to the epoch just advanced.
+  g_tlut_fix_cached = TLUT_FIX();
+  g_pal_stride_fix_cached = PAL_STRIDE_FIX(); // stride_dyn in SetTextureParams()
 
   /* commented to help prevent FIFO */
   /*
@@ -8425,7 +9411,12 @@ void DoRender()
       // Interpolate the raw 1/W register affinely (matches the hardware's
       // plane-equation approach), then apply vert_base()'s W pre-scale.
       float raw_z  = bg_lerp_f32(bgV[0].z, bgV[1].z, bgV[2].z, w0, w1, w2);
-      float safe_z = (raw_z >= 0.0001f) ? raw_z : 0.0001f;
+      // Same floor as vert_base() (FAR_CLAMP), but never above the old 0.0001:
+      // LEGACY_DEPTH's 0.001 never applied to the background quad. If the
+      // quad stayed at W = 10000 while the scene runs to 100000 it would sit in
+      // FRONT of the far scenery and hide it.
+      const float bg_floor = (g_vert_z_clamp < 0.0001f) ? g_vert_z_clamp : 0.0001f;
+      float safe_z = (raw_z >= bg_floor) ? raw_z : bg_floor;
       float W      = 1.0f / safe_z;
 
       if (!g_fixed_depth_cached)
@@ -8673,6 +9664,217 @@ void DoRender()
            (int)VTX_ALPHA_HONOR(), (int)IGNORE_TEX_ALPHA(),
            get_matched_preset_name());
 #endif
+
+  // [MAD] DEBUG census (2026-11-09, issue #16: vertices "going mad" and coming
+  // back, with no FIFO error once ta_arena_fix is on). TEMPORARY, on for the
+  // test round; flip if(1) -> if(0) here and in InitRenderer's ARMED line once
+  // it has answered. Scans what the TA decoder STORED, before any GX call, so it
+  // separates "the data is already wrong" from "GX drew it wrong":
+  //   1. structure: sum of strip counts must equal the vertex cursor, flagged
+  //      strips must equal the headers consumed, no count above the draw loop's
+  //      0x7FFF mask, no strip running past the cursor. A mismatch means the
+  //      draw loop's drawVTX / drawMod cursors desync = every later strip mad.
+  //   2. values: non-finite or W <= 0 vertices, screen position (x/W, y/W) beyond
+  //      +-4096, non-finite / huge UV. The first 3 offending strips are dumped
+  //      with their header (pcw/tsp/tcw) and list class.
+  // Line = every render with an anomaly (first 200, then every 10th), plus a
+  // heartbeat every 120 renders so a clean run still shows it is alive.
+  // arena=/carries= are ta_arena_fix's running counters: an anomaly line that
+  // follows a carries bump points at the carried strip.
+  // OFF (2026-11-09, Magforce Racing with ta_ctx_fix): structure always clean
+  // (sum/flagged ok, no over_cnt/overrun, nonfin=0). "wild" = the game's own
+  // near-plane clip (W=4, x/W ~ -27000, whole triangles off screen, GX clips
+  // them); "baduv" = an untextured off-screen dummy sprite (pcw=A0820000) with
+  // no UVs to read. Nothing to fix. Cost rnd ~3.5% -> ~10% while on.
+  // Re-read 2026-11-10 for Toy Racer, OFF again: same picture -- sum/flagged ok,
+  // over_cnt=overrun=nonfin=0, the only "bad" strips are the same off-screen
+  // dummy sprite (pcw=A0820000, W=10, no UVs) plus the game's near-plane clip
+  // (wild=210). Not the flicker. Safe to re-enable: flip if(0) back to if(1)
+  // here and in InitRenderer's ARMED line.
+  if (0)
+  {
+    static u32 s_mad_n = 0, s_mad_lines = 0, s_mad_bad = 0;
+    s_mad_n++;
+    const s32 mad_nv = (s32)(curVTX - vertices);
+    const s32 mad_np = (s32)(curMod - listModes);
+    s32 sum = 0, flagged = 0, over_cnt = 0, short_s = 0, long_s = 0, overrun = 0;
+    u32 nonfin = 0, wild = 0, baduv = 0, bad_strips = 0;
+    float maxabs = 0.0f, wmin = 1e30f, wmax = 0.0f;
+    const Vertex *sv = vertices;
+    const PolyParam *pm = listModes;
+    const PolyParam *cur_hdr = 0;
+    int detail = 0, si = 0;
+    for (const VertexList *l = lists; l != curLST; l++, si++)
+    {
+      const s32 c = l->count;
+      if (c < 0)
+      {
+        flagged++;
+        if (pm < curMod) cur_hdr = pm++;
+      }
+      const u32 raw = (u32)c & 0x7FFFFFFFu;
+      if (raw > 0x7FFFu) over_cnt++;
+      const s32 n = (s32)(raw & 0x7FFFu);
+      sum += n;
+      if (n < 3) short_s++;
+      if (n >= 1000) long_s++;
+      if (sv + n > curVTX) { overrun++; break; }
+      bool strip_bad = false;
+      int first_bad = -1;
+      for (s32 i = 0; i < n; i++)
+      {
+        const Vertex &v = sv[i];
+        bool bad = false;
+        if (!(v.z > 0.0f) || !(v.z < 1e29f) || !(v.x > -1e30f && v.x < 1e30f) ||
+            !(v.y > -1e30f && v.y < 1e30f))
+        {
+          nonfin++; bad = true;
+        }
+        else
+        {
+          if (v.z < wmin) wmin = v.z;
+          if (v.z > wmax) wmax = v.z;
+          const float sx = v.x / v.z, sy = v.y / v.z;
+          const float ax = sx < 0.0f ? -sx : sx, ay = sy < 0.0f ? -sy : sy;
+          if (ax > maxabs) maxabs = ax;
+          if (ay > maxabs) maxabs = ay;
+          if (!(sx > -4096.0f && sx < 4096.0f && sy > -4096.0f && sy < 4096.0f))
+          {
+            wild++; bad = true;
+          }
+        }
+        if (!(v.u > -1e4f && v.u < 1e4f && v.v > -1e4f && v.v < 1e4f))
+        {
+          baduv++; bad = true;
+        }
+        if (bad && first_bad < 0) first_bad = i;
+        strip_bad |= bad;
+      }
+      if (strip_bad)
+      {
+        bad_strips++;
+        if (detail < 3 && (s_mad_lines < 200 || (s_mad_n % 10) == 0))
+        {
+          detail++;
+          const char *cls = "OP";
+          const VertexList *t = TransLST, *p = PTLST;
+          if (t && l >= t && (!p || p < t || l < p)) cls = "TR";
+          else if (p && l >= p && (!t || t < p || l < t)) cls = "PT";
+          printf("[MAD]   strip#%d %s n=%d flagged=%d first_bad=%d hdr: pcw=%08X tsp=%08X tcw=%08X\n",
+                 si, cls, n, (int)(c < 0), first_bad,
+                 cur_hdr ? (u32)cur_hdr->pcw.full : 0u,
+                 cur_hdr ? (u32)cur_hdr->tsp.full : 0u,
+                 cur_hdr ? (u32)cur_hdr->tcw.full : 0u);
+          for (s32 i = 0; i < n && i < 6; i++)
+          {
+            const Vertex &v = sv[i];
+            printf("[MAD]     v%d x=%g y=%g W=%g scr=(%g,%g) uv=(%g,%g) col=%08X\n",
+                   i, (double)v.x, (double)v.y, (double)v.z,
+                   (double)(v.x / v.z), (double)(v.y / v.z),
+                   (double)v.u, (double)v.v, (u32)v.col);
+          }
+        }
+      }
+      sv += n;
+    }
+    const bool mismatch = (sum != mad_nv) || (flagged != mad_np) || over_cnt || overrun;
+    const bool anomaly = mismatch || nonfin || wild || baduv;
+    if (anomaly) s_mad_bad++;
+    if ((anomaly && (s_mad_lines < 200 || (s_mad_n % 10) == 0)) || (s_mad_n % 120) == 0)
+    {
+      s_mad_lines++;
+      printf("[MAD] n=%u frame=%u rtt=%d bit24=%d %s | nv=%d strips=%d params=%d | "
+             "sum=%d(%s) flagged=%d(%s) over_cnt=%d overrun=%d short=%d long=%d | "
+             "nonfin=%u wild=%u baduv=%u bad_strips=%u max|scr|=%g | W=%g..%g near=%g far=%g | "
+             "arena=%u carries=%u bad_renders=%u\n",
+             s_mad_n, (u32)FrameCount, (int)s_rtt_pass, ((FB_W_SOF1 & 0x1000000) != 0) ? 1 : 0,
+             anomaly ? "ANOMALY" : "ok",
+             mad_nv, (int)(curLST - lists), mad_np,
+             sum, sum == mad_nv ? "ok" : "MISMATCH",
+             flagged, flagged == mad_np ? "ok" : "MISMATCH",
+             over_cnt, overrun, short_s, long_s,
+             nonfin, wild, baduv, bad_strips, (double)maxabs,
+             (double)(wmax > 0.0f ? wmin : 0.0f), (double)wmax,
+             (double)vtx_min_Z, (double)vtx_max_Z,
+             s_arena_events, s_arena_carries, s_mad_bad);
+      fflush(stdout);
+    }
+  }
+
+  // [DEPTH] DEBUG census (2026-11-06, Maximum Speed: far scenery missing).
+  // Answers, per render: (1) how much of the frame sits at which W, (2) how many
+  // vertices are pinned at the 1/W clamp (their depth saturates; x/y stay right),
+  // (3) how many fall outside the
+  // projection's near/far planes (clipped on real Wii; Dolphin clamps), (4) how
+  // close the frame is to the vertex/strip buffers (the 38K cap wipes the frame,
+  // see [OVF]). Prints the first 6 renders, every 120th, and every 10th while
+  // the frame is over 30K vertices.
+  // OFF: found it. 56-70% of Maximum Speed's vertices sat on the 1/W floor
+  // (W = 10000), so the far scenery had no depth order -> FAR_CLAMP. The 38K
+  // cap never fired (ovf_total=0, frames hold 6-8K vertices). Safe to re-enable:
+  // flip if(0) back to if(1) here, in dbg_vtx_overflow(), in vert_base and in
+  // InitRenderer's ARMED line.
+  if (0)
+  {
+    static u32 s_dd_n = 0;
+    s_dd_n++;
+    const int dd_nv = (int)(curVTX - vertices);
+    if (s_dd_n <= 6 || (s_dd_n % 120) == 0 || (dd_nv > 30 * 1024 && (s_dd_n % 10) == 0))
+    {
+      static const float dd_edge[8] = { 1.f, 10.f, 100.f, 1000.f, 5000.f, 9990.f, 50000.f, 99990.f };
+      u32 hist[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // 0..8 = W buckets, 9 = non-finite / <= 0
+      u32 beyond_far = 0, before_near = 0, at_clamp = 0;
+      float wmin = 1e30f, wmax = 0.f;
+      const float clampW = 1.0f / g_vert_z_clamp;
+      for (const Vertex *v = vertices; v != curVTX; v++)
+      {
+        const float w = v->z;
+        if (!(w > 0.0f) || w > 1e29f) { hist[9]++; continue; }
+        int b = 0;
+        while (b < 8 && w >= dd_edge[b]) b++;
+        hist[b]++;
+        if (w >= clampW * 0.999f) at_clamp++;
+        if (w > vtx_max_Z) beyond_far++;
+        if (w < vtx_min_Z) before_near++;
+        if (w < wmin) wmin = w;
+        if (w > wmax) wmax = w;
+      }
+      u32 far_strips = 0, clamped_strips = 0;
+      {
+        const Vertex *sv = vertices;
+        for (const VertexList *l = lists; l != curLST; l++)
+        {
+          s32 c = l->count;
+          c &= 0x7FFF;
+          float mn = 1e30f;
+          for (s32 i = 0; i < c; i++)
+            if (sv[i].z < mn) mn = sv[i].z;
+          sv += c;
+          if (mn >= 1000.f) far_strips++;
+          if (mn >= clampW * 0.999f) clamped_strips++;
+        }
+      }
+      printf("[DEPTH] n=%u frame=%u bit24=%d nv=%d/%d strips=%d/%d params=%d | "
+             "near=%.5f far=%.2f p5=%.6f p6=%.6f clampW=%.0f | aa=%d(z16=%d) fixed_depth=%d legacy=%d depth_clip=%d | "
+             "W hist <1:%u <10:%u <100:%u <1k:%u <5k:%u <9990:%u <50k:%u <99990:%u >=99990:%u bad:%u | "
+             "Wmin=%.4f Wmax=%.2f beyond_far=%u before_near=%u at_clamp=%u | "
+             "strips minW>=1k:%u at_clamp:%u | raw 1/W since last line: <1e-4:%u <1e-5:%u zero/NaN:%u | far_clamp=%d | ovf_total=%u\n",
+             s_dd_n, (u32)FrameCount, ((FB_W_SOF1 & 0x1000000) != 0) ? 1 : 0,
+             dd_nv, (int)(sizeof(vertices) / sizeof(vertices[0])),
+             (int)(curLST - lists), (int)(sizeof(lists) / sizeof(lists[0])),
+             (int)(curMod - listModes),
+             vtx_min_Z, vtx_max_Z, p5, p6, clampW,
+             (int)rmode->aa, (int)(rmode->aa != 0), get_fixed_depth_preset(),
+             (int)LEGACY_DEPTH(), get_depth_clip_preset(),
+             hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7], hist[8], hist[9],
+             wmin, wmax, beyond_far, before_near, at_clamp,
+             far_strips, clamped_strips,
+             g_dbg_z_lt4, g_dbg_z_lt5, g_dbg_z_zero, (int)FAR_CLAMP(), g_dbg_vtx_ovf);
+      g_dbg_z_lt4 = g_dbg_z_lt5 = g_dbg_z_zero = 0;
+      fflush(stdout);
+    }
+  }
+
   // The projection matrix maps DC screen-space coords to GX clip space.
   // X aspect ratio is NOT corrected here — DC vertices are already in screen
   // space (x=[0..640]) and z is 1/W (depth), so a perspective matrix would
@@ -8785,6 +9987,11 @@ void DoRender()
   // the per-strip block below, so a stale 0 can never hide a live override.
   int last_tev_amode = 0;
   const bool decal_alpha_fix = DECAL_ALPHA_FIX(); // read once per frame, not per polygon
+  const bool decal_fix       = DECAL_FIX();       // ShadInstr 0 -> GX_REPLACE, same rule
+  // Either fix makes the per-strip code below own TEVSTAGE0's op (picked from
+  // TSP.ShadInstr); SetTextureParams() then leaves the op alone. With both off,
+  // SetTextureParams() keeps setting GX_MODULATE itself, exactly as before.
+  const bool stage0_op_owned = decal_alpha_fix || decal_fix;
   // fmv_format=tev: true while the 8-stage YUV program owns the TEV.
   const bool fmv_tev  = FMV_FORMAT_TEV(); // read once per frame like the rest
   bool last_yuv_tev   = false;
@@ -8983,13 +10190,15 @@ void DoRender()
     {
       GX_SetNumTexGens(1);
       GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
-      GX_SetTevOp(GX_TEVSTAGE0, GX_MODULATE);
+      // DECAL_FIX(): the background is an ordinary polygon to the PVR, so a
+      // Decal background ignores its vertex colour too.
+      GX_SetTevOp(GX_TEVSTAGE0, (decal_fix && bg_tsp.ShadInstr == 0) ? GX_REPLACE : GX_MODULATE);
 
       PolyParam bgParam = {};
       bgParam.isp = bg_isp;
       bgParam.tsp = bg_tsp;
       bgParam.tcw = bg_tcw;
-      SetTextureParams(&bgParam, decal_alpha_fix);
+      SetTextureParams(&bgParam, stage0_op_owned);
     }
     else
     {
@@ -9859,10 +11068,10 @@ void DoRender()
         bool as_kill = false;
         if (is_textured)
         {
-          SetTextureParams(stripMod, decal_alpha_fix);
-          // Under decal_alpha_fix the caller owns stage 0's op — the select
-          // pass always modulates (texA*vtxA feeds the kill).
-          if (decal_alpha_fix && last_shad_instr != GX_MODULATE)
+          SetTextureParams(stripMod, stage0_op_owned);
+          // Under decal_alpha_fix/decal_fix the caller owns stage 0's op — the
+          // select pass always modulates (texA*vtxA feeds the kill).
+          if (stage0_op_owned && last_shad_instr != GX_MODULATE)
           {
             GX_SetTevOp(GX_TEVSTAGE0, GX_MODULATE);
             last_shad_instr = GX_MODULATE;
@@ -9971,15 +11180,20 @@ void DoRender()
 
         if (is_textured)
         {
-          SetTextureParams(stripMod, decal_alpha_fix);
+          SetTextureParams(stripMod, stage0_op_owned);
 
           // TSP.ShadInstr==2 (DecalAlpha) needs GX_DECAL instead of GX_MODULATE on
-          // TEVSTAGE0 (see DECAL_ALPHA_FIX() above for why). Gated on decal_alpha_fix
-          // so the off path never reads tsp.ShadInstr here — SetTextureParams() above
-          // already set GX_MODULATE unconditionally either way.
-          if (decal_alpha_fix)
+          // TEVSTAGE0 (see DECAL_ALPHA_FIX() above for why), and ShadInstr==0
+          // (Decal) needs GX_REPLACE (see DECAL_FIX()). Gated on stage0_op_owned
+          // so the off path never reads tsp.ShadInstr here — SetTextureParams()
+          // above already set GX_MODULATE unconditionally in that case.
+          if (stage0_op_owned)
           {
-            int tev_op = (stripMod->tsp.ShadInstr == 2) ? GX_DECAL : GX_MODULATE;
+            int tev_op = GX_MODULATE;
+            if (decal_alpha_fix && stripMod->tsp.ShadInstr == 2)
+              tev_op = GX_DECAL;
+            else if (decal_fix && stripMod->tsp.ShadInstr == 0)
+              tev_op = GX_REPLACE;
             if (tev_op != last_shad_instr)
             {
               GX_SetTevOp(GX_TEVSTAGE0, tev_op);
@@ -10009,7 +11223,7 @@ void DoRender()
           if (tev_amode || last_tev_amode)
           {
             tev_stage0_alpha_mode(tev_amode,
-                                  decal_alpha_fix ? last_shad_instr : GX_MODULATE);
+                                  stage0_op_owned ? last_shad_instr : GX_MODULATE);
             last_tev_amode = tev_amode;
           }
           u32 fmt = stripMod->tcw.NO_PAL.PixelFmt;
@@ -10121,6 +11335,8 @@ void DoRender()
             int op = GX_MODULATE;
             if (decal_alpha_fix && is_textured && stripMod->tsp.ShadInstr == 2)
               op = GX_DECAL;
+            else if (decal_fix && is_textured && stripMod->tsp.ShadInstr == 0)
+              op = GX_REPLACE;
             // last_fog_mode is this strip's mode: the fog block above already
             // ran and cached it, but the program overwrote the stage it lives
             // in, so hand it to the restore to reinstall.
@@ -10642,6 +11858,11 @@ void DoRender()
     return;
   }
 
+  // VBL_FLIP_FIX(): flip at the vblank, not now -- a second render in the same
+  // vblank copies over this back buffer and only the last one is shown.
+  const bool vflip = VBL_FLIP_FIX();
+  if (vflip && ((s_gx_pending && s_gx_pending_vf) || s_vf_pending))
+    s_toyr_vrep++; // [TOYR]: a frame of this vblank is replaced before it was shown
   GX_CopyDisp(frameBuffer[fb], GX_TRUE);
   if (async_render)
   {
@@ -10650,11 +11871,14 @@ void DoRender()
     // and only then flips VI to this buffer. Toggling fb makes the next frame
     // render into the other XFB, so the CPU never copies into the buffer VI
     // is about to scan out — true double buffering.
+    // VBL_FLIP_FIX(): no toggle yet -- the flip (VBlank()) swaps fb.
     s_gx_done_irq = false; // must clear BEFORE queuing the token (irq race)
     GX_SetDrawDone();
     s_gx_pending = true;
     s_gx_pending_fb = fb;
-    fb ^= 1;
+    s_gx_pending_vf = vflip;
+    if (!vflip)
+      fb ^= 1;
   }
   else
   {
@@ -10664,11 +11888,18 @@ void DoRender()
 
     DrawXfbFpsText(frameBuffer[fb]);
 
-    VIDEO_SetNextFramebuffer(frameBuffer[fb]);
-    VIDEO_Flush();
+    if (vflip)
+      s_vf_pending = true;   // VBlank() flips it and swaps fb
+    else
+    {
+      s_vf_pending = false;
+      VIDEO_SetNextFramebuffer(frameBuffer[fb]);
+      VIDEO_Flush();
+    }
   }
 
   s_did_3d_render = true;
+  s_vbl_3d_present = true; // VBL_FB_FIX(): this vblank must not blit VRAM over it
 
   // Mark the VRAM framebuffer as "produced by the PVR / already on screen".
   // VBlank() checks this magic word and only presents the VRAM framebuffer
@@ -10870,6 +12101,8 @@ void PresentFramebuffer()
 //     framebuffer -> scan it out of VRAM and present it.
 void VBlank()
 {
+  s_toyr_vbl++; // [TOYR] cadence counter (one add per vblank)
+
   // ASYNC_RENDER(): if the queued frame finished since last vblank, put it on
   // screen now (non-blocking) — without this, a game that stops submitting
   // frames (static menu) would never show its last rendered frame.
@@ -10890,8 +12123,25 @@ void VBlank()
       s_cmp_vb_passes = s_cmp_passes;
   }
 
+  // VBL_FB_FIX(): read AFTER the compose backstop above, so a composed frame it
+  // just flushed counts as this vblank's 3D frame. Cleared every vblank.
+  const bool vbl_3d = s_vbl_3d_present;
+  s_vbl_3d_present = false;
+
   if (!FB_R_CTRL.fb_enable)
     return;   // display output disabled
+
+  // VBL_FB_FIX(): a 3D frame went out since the last vblank (or a composed one is
+  // still being assembled in the EFB): the VRAM framebuffer holds no 3D picture,
+  // blitting it now would replace that frame with a stale image. Re-arm the
+  // marker on what is scanned out instead, so only a CPU write from here on
+  // asks for a VRAM present -- Flycast: render_called + per-vblank fb watch.
+  if ((vbl_3d || s_cmp_active) && VBL_FB_FIX())
+  {
+    fb_stamp_present_magic_at(FB_R_SOF1);
+    s_toyr_gate++;
+    return;
+  }
 
   if (!fb_needs_present())
     return;   // on-screen image is still the PVR render; nothing new
@@ -10902,6 +12152,7 @@ void VBlank()
   if(DEBUG_MESSAGE() || LOGO_ARMED()) printf("[PATH] VBlank-FB present: FB_R_SOF1=%08X fb_depth=%d\n",
     FB_R_SOF1, (int)FB_R_CTRL.fb_depth);
 
+  s_toyr_vfb++;
   PresentFramebuffer();
   s_did_3d_render = false;
   FrameCount++;
@@ -11955,6 +13206,7 @@ static void fb2d_log_candidate(bool after_3d, u32 VtxCnt)
 }
 
 #if SCENE_DEBUG_LOG
+extern u32 g_scn_raw_left;        // ta.cpp: [RAW] blocks still to print (0 = dump off)
 static u32 s_scn_pass_no     = 0; // every StartRender, ever
 static u32 s_scn_burst       = 0; // passes logged in the current burst
 static u32 s_scn_quiet_until = 0; // pass number the next burst may start at
@@ -11996,6 +13248,11 @@ static void scene_dump_pass()
   if (!want)
     return;
 
+  // [RAW]: the first burst pass also arms the raw TA dump (ta.cpp), which prints
+  // the next SCN_RAW_BLOCKS 32-byte blocks the game submits, unparsed.
+  if (s_scn_burst == 0)
+    g_scn_raw_left = SCN_RAW_BLOCKS;
+
   printf("[SCN] === pass=%u (burst %u/%d) frame=%u bit24=%d W_SOF1=%08X R_SOF1=%08X fb_depth=%d\n",
          s_scn_pass_no, s_scn_burst + 1, SCN_BURST, (u32)FrameCount, b24 ? 1 : 0,
          (u32)FB_W_SOF1, (u32)FB_R_SOF1, (int)FB_R_CTRL.fb_depth);
@@ -12018,8 +13275,44 @@ static void scene_dump_pass()
          vtx_min_Z, vtx_max_Z,
          get_framebuffer_2d(), get_render_to_texture_preset(),
          get_list_order_preset());
+  {
+    // Everything a multi-pass / mirror / RTT frame is decided from. Read the
+    // headers of a burst against each other: same frame= with different W_SOF1
+    // or clip bands = several viewports per frame; bit24=1 = render to texture.
+    const u32 xc = FB_X_CLIP.full, yc = FB_Y_CLIP.full;
+    u32 rx0 = 0xFFFFFFFFu, ry0 = 0xFFFFFFFFu, rx1 = 0xFFFFFFFFu, ry1 = 0xFFFFFFFFu;
+    const bool rgn_ok = split_region_bounds(&rx0, &ry0, &rx1, &ry1);
+    printf("[SCN]     W_CTRL=%08X pack=%d stride=%u XCLIP=%u..%u YCLIP=%u..%u tclip=%08X "
+           "R_SIZE=%08X R_CTRL=%08X SCALER=%08X\n",
+           (u32)FB_W_CTRL, (int)(FB_W_CTRL & 7), (u32)((FB_W_LINESTRIDE & 0x1FF) * 8),
+           (u32)(xc & 0x7FF), (u32)((xc >> 16) & 0x7FF),
+           (u32)(yc & 0x3FF), (u32)((yc >> 16) & 0x3FF), ta_tileclip,
+           (u32)FB_R_SIZE, (u32)FB_R_CTRL.full, (u32)SCALER_CTL.full);
+    printf("[SCN]     REGION=%08X(%s %d..%d,%d..%d) PARAM_BASE=%08X PARAMCFG=%08X FEEDCFG=%08X "
+           "GLOBCLIP=%08X SHADSCALE=%08X HALFOFF=%08X CULLVAL=%08X PERPVAL=%08X\n",
+           (u32)REGION_BASE, rgn_ok ? "ok" : "unparsed",
+           (int)rx0, (int)rx1, (int)ry0, (int)ry1,
+           (u32)PARAM_BASE, (u32)FPU_PARAM_CFG, (u32)ISP_FEED_CFG,
+           (u32)TA_GLOB_TILE_CLIP, (u32)FPU_SHAD_SCALE, (u32)HALF_OFFSET,
+           (u32)FPU_CULL_VAL, (u32)FPU_PERP_VAL);
+  }
 
   u32 lt_count[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+  // [SIG] state histogram (2026-11-09, Soldier of Fortune: most world textures
+  // black). The per-strip list below is capped at SCN_MAX_STRIPS and a SOF frame
+  // is far bigger, so this walks EVERY strip and groups them by the whole render
+  // state that can turn a textured surface black: list type, blend factors,
+  // ShadInstr, UseAlpha/IgnoreTexA, Col_Type, Offset/Gouraud, fog, texture
+  // format, and two derived bits: vertex-0 RGB == 0 ("blk") and vertex-0 alpha
+  // == 0 ("a0"). One line per distinct state, n = strips in it, so
+  // "tex=1 blk=1 n=900" reads straight off as "900 textured strips multiply
+  // their texture by a zero vertex colour".
+  struct SigRow { u32 key; u32 n; u32 first; u32 addr; u32 tsp; u32 tcw; u32 col; u32 spc; };
+  static const int SIG_MAX = 48;
+  SigRow sig[SIG_MAX];
+  int    sig_n = 0;
+  u32    sig_lost = 0;
 
   int idx = 0;
   for (; l != curLST; l++, idx++)
@@ -12031,14 +13324,61 @@ static void scene_dump_pass()
 
     lt_count[cur->pcw.ListType & 7]++;
 
+    {
+      const u32 vcol = (c > 0) ? vtx[0].col : 0;
+      const u32 blk  = ((vcol & 0x00FFFFFFu) == 0) ? 1u : 0u;
+      const u32 a0   = ((vcol >> 24) == 0)         ? 1u : 0u;
+      const u32 key  = ((u32)cur->pcw.ListType & 7)
+                     | ((u32)cur->pcw.Texture      << 3)
+                     | ((u32)cur->tsp.SrcInstr     << 4)
+                     | ((u32)cur->tsp.DstInstr     << 7)
+                     | ((u32)cur->tsp.ShadInstr    << 10)
+                     | ((u32)cur->tsp.UseAlpha     << 12)
+                     | ((u32)cur->tsp.IgnoreTexA   << 13)
+                     | ((u32)cur->pcw.Col_Type     << 14)
+                     | ((u32)cur->pcw.Offset       << 16)
+                     | ((u32)cur->pcw.Gouraud      << 17)
+                     | ((u32)cur->isp.ZWriteDis    << 18)
+                     | ((u32)cur->tsp.FogCtrl      << 19)
+                     | ((u32)cur->tcw.NO_PAL.PixelFmt << 21)
+                     | ((u32)cur->tcw.NO_PAL.VQ_Comp  << 24)
+                     | ((u32)cur->tcw.NO_PAL.MipMapped << 25)
+                     | (blk << 26) | (a0 << 27);
+      int s = 0;
+      for (; s < sig_n; s++)
+        if (sig[s].key == key) break;
+      if (s == sig_n)
+      {
+        if (sig_n < SIG_MAX)
+        {
+          sig[s].key   = key;  sig[s].n = 0;
+          sig[s].first = (u32)idx;
+          sig[s].addr  = (u32)((cur->tcw.NO_PAL.TexAddr << 3) & VRAM_MASK);
+          sig[s].tsp   = cur->tsp.full;
+          sig[s].tcw   = cur->tcw.full;
+          sig[s].col   = vcol;
+          sig[s].spc   = (c > 0) ? vtx[0].spc : 0;
+          sig_n++;
+        }
+        else
+          s = -1;
+      }
+      if (s >= 0) sig[s].n++; else sig_lost++;
+    }
+
     if (idx < SCN_MAX_STRIPS)
     {
       // Screen bbox: x,y are W-prescaled (screen x = x/W), same math the
       // [SS]/[LOGO] dumps use. W is the raw view depth (larger = farther).
       float minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
       float minw = 1e30f, maxw = -1e30f;
+      float minu = 1e30f, maxu = -1e30f, minv = 1e30f, maxv = -1e30f;
       for (s32 i = 0; i < c; i++)
       {
+        if (vtx[i].u < minu) minu = vtx[i].u;
+        if (vtx[i].u > maxu) maxu = vtx[i].u;
+        if (vtx[i].v < minv) minv = vtx[i].v;
+        if (vtx[i].v > maxv) maxv = vtx[i].v;
         const float z  = vtx[i].z;
         const float iw = (z != 0.0f) ? 1.0f / z : 0.0f;
         const float sx = vtx[i].x * iw, sy = vtx[i].y * iw;
@@ -12064,7 +13404,9 @@ static void scene_dump_pass()
       // tool's address convention.
       printf("[SCN] #%03d %s lt=%d cnt=%2d tex=%d addr=%06X fmt=%d vq=%d pal=%d %dx%d "
              "src=%d dst=%d shad=%d usea=%d ita=%d zw=%d dm=%d cull=%d ct=%d col=%08X "
-             "x=%.0f..%.0f y=%.0f..%.0f W=%.5f..%.2f\n",
+             "uc=%d tc=%08X x=%.0f..%.0f y=%.0f..%.0f W=%.5f..%.2f "
+             "off=%d gou=%d fog=%d mip=%d clr=%d spc=%08X tsp=%08X tcw=%08X "
+             "u=%.2f..%.2f v=%.2f..%.2f\n",
              idx, cls, (int)cur->pcw.ListType, (int)c, (int)cur->pcw.Texture,
              tex_addr, (int)cur->tcw.NO_PAL.PixelFmt, (int)cur->tcw.NO_PAL.VQ_Comp,
              (int)cur->tcw.PAL.PalSelect,
@@ -12073,12 +13415,38 @@ static void scene_dump_pass()
              (int)cur->tsp.ShadInstr, (int)cur->tsp.UseAlpha, (int)cur->tsp.IgnoreTexA,
              (int)cur->isp.ZWriteDis, (int)cur->isp.DepthMode, (int)cur->isp.CullMode,
              (int)cur->pcw.Col_Type, vtx[0].col,
-             minx, maxx, miny, maxy, minw, maxw);
+             (int)cur->pcw.User_Clip, listTileClip[cur - listModes],
+             minx, maxx, miny, maxy, minw, maxw,
+             (int)cur->pcw.Offset, (int)cur->pcw.Gouraud, (int)cur->tsp.FogCtrl,
+             (int)cur->tcw.NO_PAL.MipMapped, (int)cur->tsp.ColorClamp,
+             (c > 0) ? vtx[0].spc : 0u, (u32)cur->tsp.full, (u32)cur->tcw.full,
+             minu, maxu, minv, maxv);
     }
     vtx += c;
   }
   if (idx > SCN_MAX_STRIPS)
     printf("[SCN]  ... %d more strips not shown\n", idx - SCN_MAX_STRIPS);
+  {
+    // One line per distinct render state over ALL strips (see the [SIG] note
+    // above). first= is the strip index of its first member, addr/col/spc/tsp/
+    // tcw are that first member's, so any row can be matched to a #NNN line or
+    // fed to debug_skip_tex=0x<addr> to see what it draws.
+    static const char *const ltn[8] = { "OP", "OPmv", "TR", "TRmv", "PT", "5", "6", "7" };
+    for (int s = 0; s < sig_n; s++)
+    {
+      const u32 k = sig[s].key;
+      printf("[SIG] n=%5u %s tex=%u src=%u dst=%u shad=%u usea=%u ita=%u ct=%u off=%u gou=%u "
+             "zw=%u fog=%u fmt=%u vq=%u mip=%u blk=%u a0=%u | first=#%u addr=%06X col=%08X "
+             "spc=%08X tsp=%08X tcw=%08X\n",
+             sig[s].n, ltn[k & 7], (k >> 3) & 1, (k >> 4) & 7, (k >> 7) & 7, (k >> 10) & 3,
+             (k >> 12) & 1, (k >> 13) & 1, (k >> 14) & 3, (k >> 16) & 1, (k >> 17) & 1,
+             (k >> 18) & 1, (k >> 19) & 3, (k >> 21) & 7, (k >> 24) & 1, (k >> 25) & 1,
+             (k >> 26) & 1, (k >> 27) & 1,
+             sig[s].first, sig[s].addr, sig[s].col, sig[s].spc, sig[s].tsp, sig[s].tcw);
+    }
+    if (sig_lost)
+      printf("[SIG] ... %u strips in states beyond the first %d not counted\n", sig_lost, SIG_MAX);
+  }
   // PT is ListType 4 (ta.h), not 3 — 3 is the translucent modifier volume.
   printf("[SCN]     SUMMARY lt: OP=%u TR=%u PT=%u modvol=%u other=%u\n",
          lt_count[0], lt_count[2], lt_count[4], lt_count[1] + lt_count[3],
@@ -12098,7 +13466,695 @@ static void scene_dump_pass()
 }
 #endif // SCENE_DEBUG_LOG
 
-void StartRender()
+// ── [TET] Sega Tetris slowdown probe (2026-11-09) ────────────────────────────
+// Report: ~100% speed at the start of the game, ~50% once the well fills with
+// shiny blocks, although every block is the same. One line per TET_WINDOW
+// StartRender passes (~2 s), written to /ndclog.txt, so the log of a run shows
+// the slowdown AS the block count grows. It answers, in this order:
+//   1. [TET] time split. fr = wall ms per pass (spd = 16.68/fr, i.e. % of 60 Hz);
+//      rend = ms inside DoRender (texture decodes and in-render GP waits are
+//      inside it); gxw = ms blocked on the GP over ALL waits; dec = ms decoding
+//      textures (n = decodes per pass); bind = SetTextureParams calls per pass.
+//        - rend tracks fr             -> the renderer is the cost; read 2-5.
+//        - rend flat, fr grows        -> SH4/TA is the cost, not the renderer.
+//        - gxw large inside rend      -> GPU fill bound (overdraw), see fill=.
+//        - dec/n grows with the blocks-> the shiny texture is re-decoded
+//                                        (cache miss every strip or frame).
+//   2. [TET] geometry of the HEAVIEST pass of the window, by list: strips and
+//      vertices for OP/TR/PT/modvol, how many are textured, carry an Offset
+//      (specular) colour, blend additively (Src One / Dst One), are fogged.
+//   3. [TET] fill. Sum of screen bounding-box areas / 640x480, per list, from
+//      every TET_FILL_EVERY-th pass. 3.0x on TR = every pixel blended 3 times.
+//      Bounding box, so it over-counts rotated strips (upper bound).
+//   4. [TET] presets that multiply per-strip cost (sorts, offset stage, seam).
+//   5. [TETS] the heaviest pass's strips grouped by full render state, and
+//      [TETT] grouped by texture (addr = VRAM, so the same shiny texture on all
+//      blocks shows as ONE row with a big n).
+// Cost: one walk over the strips per pass (~50-80 cycles/strip, well under 0.1 ms
+// at a few hundred strips) plus a per-vertex bbox pass on 1 pass in 4. Flip the
+// if(1) in tet_census_pass() to if(0) to silence it; the accumulators stay.
+// OFF (if(0)) since 2026-11-09: ONE capture ruled the renderer out. In a heavy
+// well (~2000-2300 strips, 14-16K vertices/frame, 7 v/st) rend was 1.2-1.4 ms of a
+// 24-29 ms frame, gxw=0.00 (the GPU never made the CPU wait), dec=0 (no texture
+// re-decode, 6-8 shared 256x32 block textures), fill ~7x but irrelevant. The time
+// is on the CPU side: SH4 per-vertex work (non-AICA cost scaled ~linearly with
+// vertices/frame) plus AICA, which swings with vox (37 voices = 69%, 63 voices =
+// 54% at similar geometry). Safe to re-enable (flip both if(1) back) to compare.
+#define TET_WINDOW     120   // StartRender passes per report
+#define TET_FILL_EVERY 4     // bbox fill scan on 1 pass in N (power of two)
+#define TET_ROWS       24    // distinct render states kept per pass
+#define TET_TEXS       16    // distinct textures kept per pass
+#define TET_TOP        8     // [TETS]/[TETT] rows printed
+
+struct TetRow { u32 key, n, verts, tsp, tcw, col; };
+struct TetTex { u32 tcw, tsp, n, verts; };
+struct TetPass
+{
+  u32 frame, strips, verts;
+  u32 cs[4], cv[4];                       // OP, TR, PT, modvol/other: strips, verts
+  u32 textured, offs, add, fog, nozw;
+  int rows_n, tex_n;
+  u32 rows_lost, tex_lost;
+  TetRow rows[TET_ROWS];
+  TetTex tex[TET_TEXS];
+};
+
+static TetPass s_tet_cur, s_tet_best;
+static u32     s_tet_pass_no = 0;
+static u32     s_tet_win_n = 0, s_tet_win_rtt = 0, s_tet_win_strips = 0, s_tet_win_verts = 0;
+static u64     s_tet_win_t0 = 0;
+static float   s_tet_fill[4] = { 0, 0, 0, 0 };
+static u32     s_tet_fill_n = 0;
+
+static double tet_ms(u64 t) { return (double)ticks_to_microsecs(t) / 1000.0; }
+
+static void tet_report()
+{
+  const double n    = (double)s_tet_win_n;
+  const double wall = tet_ms(TET_TICKS() - s_tet_win_t0);
+  const double fr   = wall / n;
+  const TetPass *b  = &s_tet_best;
+
+  printf("[TET] pass=%u win=%u rtt=%u drawn=%u fr=%.1fms spd=%.0f%% | rend=%.2f gxw=%.2f dec=%.2f(n=%.1f) "
+         "bind=%.0f ms/pass | strips avg=%.0f max=%u verts avg=%.0f max=%u v/st=%.1f rend=%.1fus/strip\n",
+         s_tet_pass_no, s_tet_win_n, s_tet_win_rtt, s_tet_drawn, fr, 16.683 * 100.0 / fr,
+         tet_ms(s_tet_rend) / n, tet_ms(s_tet_gxw) / n, tet_ms(s_tet_dec_t) / n,
+         (double)s_tet_dec / n, (double)s_tet_binds / n,
+         (double)s_tet_win_strips / n, b->strips, (double)s_tet_win_verts / n, b->verts,
+         s_tet_win_strips ? (double)s_tet_win_verts / (double)s_tet_win_strips : 0.0,
+         // rend over strips of ALL passes in the window; frameskipped passes add strips but no rend
+         // time, so read this one only when drawn == win.
+         s_tet_win_strips ? tet_ms(s_tet_rend) * 1000.0 / (double)s_tet_win_strips : 0.0);
+  printf("[TET]   heaviest pass (frame=%u): OP s=%u v=%u | TR s=%u v=%u | PT s=%u v=%u | mv/other s=%u v=%u"
+         " | textured=%u offset=%u additive=%u fogged=%u zwrite_off=%u | states=%d%s textures=%d%s\n",
+         b->frame, b->cs[0], b->cv[0], b->cs[1], b->cv[1], b->cs[2], b->cv[2], b->cs[3], b->cv[3],
+         b->textured, b->offs, b->add, b->fog, b->nozw,
+         b->rows_n, b->rows_lost ? "+" : "", b->tex_n, b->tex_lost ? "+" : "");
+  {
+    const float fn = s_tet_fill_n ? (float)s_tet_fill_n : 1.0f;
+    const float o = s_tet_fill[0] / fn, t = s_tet_fill[1] / fn, p = s_tet_fill[2] / fn;
+    printf("[TET]   fill (bbox/640x480, %u samples): OP=%.2fx TR=%.2fx PT=%.2fx total=%.2fx\n",
+           s_tet_fill_n, o, t, p, o + t + p);
+  }
+  printf("[TET]   presets: tex_cache=%d trans_sort=%d autosort=%d offset_col=%d seam=%d fog=%d "
+         "fixed_depth=%d hud_pass=%d punch=%d layer_sort=%d graphics=%d\n",
+         get_texture_cache_preset(), (int)TRANS_SORT(), AUTOSORT(), (int)OFFSET_COLOR_FIX(),
+         (int)SEAM_FIX(), (int)FOG(), get_fixed_depth_preset(), HUD_PASS(),
+         (int)PUNCH_THROUGH_FIX(), (int)LAYER_SORT(), get_graphism_preset());
+
+  // Top rows by strip count, copied so the sort cannot disturb the saved pass.
+  {
+    TetRow r[TET_ROWS];
+    const int rn = b->rows_n;
+    memcpy(r, b->rows, sizeof(TetRow) * rn);
+    for (int i = 1; i < rn; i++)
+    {
+      TetRow v = r[i];
+      int j = i;
+      while (j > 0 && r[j - 1].n < v.n) { r[j] = r[j - 1]; j--; }
+      r[j] = v;
+    }
+    for (int i = 0; i < rn && i < TET_TOP; i++)
+    {
+      const u32 k = r[i].key;
+      const u32 lt = k & 7;
+      printf("[TETS] n=%3u v=%4u %s tex=%u src=%u dst=%u shad=%u usea=%u ita=%u off=%u gou=%u fog=%u zw=%u dm=%u"
+             " | col=%08X tsp=%08X tcw=%08X\n",
+             r[i].n, r[i].verts, lt == 0 ? "OP" : lt == 2 ? "TR" : lt == 4 ? "PT" : "MV",
+             (k >> 3) & 1, (k >> 4) & 7, (k >> 7) & 7, (k >> 10) & 3, (k >> 12) & 1, (k >> 13) & 1,
+             (k >> 14) & 1, (k >> 15) & 1, (k >> 16) & 3, (k >> 18) & 1, (k >> 19) & 7,
+             r[i].col, r[i].tsp, r[i].tcw);
+    }
+  }
+  {
+    TetTex t[TET_TEXS];
+    const int tn = b->tex_n;
+    memcpy(t, b->tex, sizeof(TetTex) * tn);
+    for (int i = 1; i < tn; i++)
+    {
+      TetTex v = t[i];
+      int j = i;
+      while (j > 0 && t[j - 1].n < v.n) { t[j] = t[j - 1]; j--; }
+      t[j] = v;
+    }
+    TCW tc; TSP ts;
+    for (int i = 0; i < tn && i < TET_TOP; i++)
+    {
+      tc.full = t[i].tcw; ts.full = t[i].tsp;
+      printf("[TETT] n=%3u v=%4u addr=%06X fmt=%d vq=%d mip=%d scan=%d stride=%d %dx%d filt=%d mipd=%d sup=%d"
+             " clampUV=%d%d flipUV=%d%d | tsp=%08X tcw=%08X\n",
+             t[i].n, t[i].verts, (u32)((tc.NO_PAL.TexAddr << 3) & VRAM_MASK),
+             (int)tc.NO_PAL.PixelFmt, (int)tc.NO_PAL.VQ_Comp, (int)tc.NO_PAL.MipMapped,
+             (int)tc.NO_PAL.ScanOrder, (int)tc.NO_PAL.StrideSel,
+             8 << ts.TexU, 8 << ts.TexV, (int)ts.FilterMode, (int)ts.MipMapD, (int)ts.SupSample,
+             (int)ts.ClampU, (int)ts.ClampV, (int)ts.FlipU, (int)ts.FlipV, t[i].tsp, t[i].tcw);
+    }
+  }
+  fflush(stdout); // fully buffered file on the SD card: a power-cycle loses the tail otherwise
+}
+
+// Called at the top of StartRender, before any path that returns.
+static void tet_census_pass()
+{
+  if (0)
+  {
+    s_tet_pass_no++;
+    if (s_tet_win_n == 0)
+      s_tet_win_t0 = TET_TICKS();
+
+    TetPass *p = &s_tet_cur;
+    memset(p, 0, sizeof(*p));
+    p->frame = (u32)FrameCount;
+
+    const bool do_fill = ((s_tet_pass_no & (TET_FILL_EVERY - 1)) == 0);
+    float fill[4] = { 0, 0, 0, 0 };
+
+    // Same walk as scene_dump_pass(): count < 0 marks a new param header.
+    const VertexList *l   = lists;
+    const Vertex     *vtx = vertices;
+    const PolyParam  *mod = listModes;
+    const PolyParam  *cur = mod;
+    for (; l != curLST; l++)
+    {
+      s32 c = l->count;
+      if (c < 0)
+        cur = mod++;
+      c &= 0x7FFF;
+
+      const u32 lt  = cur->pcw.ListType & 7;
+      const int cl  = (lt == 0) ? 0 : (lt == 2) ? 1 : (lt == 4) ? 2 : 3;
+      const u32 tex = cur->pcw.Texture ? 1u : 0u;
+      p->strips++;  p->verts += (u32)c;
+      p->cs[cl]++;  p->cv[cl] += (u32)c;
+      p->textured += tex;
+      p->offs     += cur->pcw.Offset ? 1u : 0u;
+      p->fog      += cur->tsp.FogCtrl ? 1u : 0u;
+      p->nozw     += cur->isp.ZWriteDis ? 1u : 0u;
+      if (cur->tsp.SrcInstr == 1 && cur->tsp.DstInstr == 1)
+        p->add++;
+
+      const u32 key = lt
+                    | (tex << 3)
+                    | ((u32)cur->tsp.SrcInstr   << 4)
+                    | ((u32)cur->tsp.DstInstr   << 7)
+                    | ((u32)cur->tsp.ShadInstr  << 10)
+                    | ((u32)cur->tsp.UseAlpha   << 12)
+                    | ((u32)cur->tsp.IgnoreTexA << 13)
+                    | ((u32)cur->pcw.Offset     << 14)
+                    | ((u32)cur->pcw.Gouraud    << 15)
+                    | ((u32)cur->tsp.FogCtrl    << 16)
+                    | ((u32)cur->isp.ZWriteDis  << 18)
+                    | ((u32)cur->isp.DepthMode  << 19);
+      int s = 0;
+      for (; s < p->rows_n; s++)
+        if (p->rows[s].key == key) break;
+      if (s == p->rows_n)
+      {
+        if (p->rows_n < TET_ROWS)
+        {
+          TetRow *r = &p->rows[p->rows_n++];
+          r->key = key; r->n = 0; r->verts = 0;
+          r->tsp = cur->tsp.full; r->tcw = cur->tcw.full;
+          r->col = (c > 0) ? vtx[0].col : 0u;
+        }
+        else
+          s = -1;
+      }
+      if (s >= 0) { p->rows[s].n++; p->rows[s].verts += (u32)c; }
+      else        p->rows_lost++;
+
+      if (tex)
+      {
+        const u32 tcw = cur->tcw.full;
+        const u32 tu  = cur->tsp.TexU, tv = cur->tsp.TexV;
+        int t = 0;
+        for (; t < p->tex_n; t++)
+        {
+          const TetTex *e = &p->tex[t];
+          TSP es; es.full = e->tsp;
+          if (e->tcw == tcw && es.TexU == tu && es.TexV == tv) break;
+        }
+        if (t == p->tex_n)
+        {
+          if (p->tex_n < TET_TEXS)
+          {
+            TetTex *e = &p->tex[p->tex_n++];
+            e->tcw = tcw; e->tsp = cur->tsp.full; e->n = 0; e->verts = 0;
+          }
+          else
+            t = -1;
+        }
+        if (t >= 0) { p->tex[t].n++; p->tex[t].verts += (u32)c; }
+        else        p->tex_lost++;
+      }
+
+      if (do_fill && c > 0)
+      {
+        // Screen bbox of the strip, clamped to the 640x480 canvas. x,y are
+        // W-prescaled (screen = x/W), same math as the [SCN] strip lines.
+        float minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
+        for (s32 i = 0; i < c; i++)
+        {
+          const float z  = vtx[i].z;
+          const float iw = (z != 0.0f) ? 1.0f / z : 0.0f;
+          const float sx = vtx[i].x * iw, sy = vtx[i].y * iw;
+          if (sx < minx) minx = sx;
+          if (sx > maxx) maxx = sx;
+          if (sy < miny) miny = sy;
+          if (sy > maxy) maxy = sy;
+        }
+        if (minx < 0.f) minx = 0.f;
+        if (miny < 0.f) miny = 0.f;
+        if (maxx > 640.f) maxx = 640.f;
+        if (maxy > 480.f) maxy = 480.f;
+        if (maxx > minx && maxy > miny)
+          fill[cl] += (maxx - minx) * (maxy - miny);
+      }
+      vtx += c;
+    }
+
+    s_tet_win_n++;
+    s_tet_win_strips += p->strips;
+    s_tet_win_verts  += p->verts;
+    if (FB_W_SOF1 & 0x1000000)
+      s_tet_win_rtt++;
+    if (do_fill)
+    {
+      for (int i = 0; i < 4; i++)
+        s_tet_fill[i] += fill[i] / (640.f * 480.f);
+      s_tet_fill_n++;
+    }
+    if (s_tet_win_n == 1 || p->strips > s_tet_best.strips)
+      memcpy(&s_tet_best, p, sizeof(TetPass));
+
+    if (s_tet_win_n >= TET_WINDOW)
+    {
+      tet_report();
+      s_tet_win_n = s_tet_win_rtt = s_tet_win_strips = s_tet_win_verts = 0;
+      s_tet_fill[0] = s_tet_fill[1] = s_tet_fill[2] = s_tet_fill[3] = 0.f;
+      s_tet_fill_n = 0;
+      s_tet_gxw = s_tet_rend = s_tet_dec_t = 0;
+      s_tet_dec = s_tet_binds = s_tet_drawn = 0;
+    }
+  }
+}
+
+// ── [TOYR] Toy Racer flicker census ─────────────────────────────────────────
+// TEMPORARY (2026-11-10), now OFF (if(0) in toyr_census_pass() and in
+// InitRenderer's ARMED line) -- safe to re-enable: flip both to if(1).
+//
+// Round 1 (2026-11-10, split_screen=both) found: Toy Racer renders TWO passes
+// per vblank -- 20 strips from PARAM_BASE 000000, then 0.4 ms later the
+// 1138-strip scene from 400000 (ta_ctx_fix splits them) -- and the presented
+// frame counter rose by TWO per pair: VBlank() blitted the VRAM framebuffer over
+// every 3D frame -> VBL_FB_FIX(). [MAD] structure clean (only the known
+// off-screen dummy sprite), dec=0, skip=0, arena fine: not TA data, not textures.
+// Round 2 keys the comparison by PARAM_BASE context (a "role"): every pass is
+// compared with the previous pass of the SAME context, so the two-pass frame no
+// longer fakes RET/GONE/JUMP; and it prints what decides how the pair reaches
+// the screen.
+//
+// Per pass line:
+//   role=N PB=  context this pass renders (PARAM_BASE & 0xF00000), its role slot
+//   prev=path   StartRender exit the PREVIOUS pass took: RENDER (drawn+shown),
+//               split_draw / split_partial (composed into a band, not shown),
+//               skipped, RTT_render, 2D_blit... (s_sr_name)
+//   fc=+N       frames presented since the previous pass; vbl=+N vblanks
+//   vfb=+N      VBlank() VRAM framebuffer blits since the previous pass (should
+//               stay 0 in a 3D game with vbl_fb_fix=on); cmp=+N composed frames
+//               shown; gate=+N vblanks where VBL_FB_FIX() refused the VRAM blit;
+//               rep=+N frames VBL_FLIP_FIX() let a later render of the same
+//               vblank replace before they were ever shown (Toy Racer: the
+//               20-strip pass, once per frame)
+//   strips/verts per list class; hdr/new/gone/ret/chg against the same role's
+//               previous passes (ret = header present 2 passes ago, absent last
+//               pass, back now = the A-B-A of a real flicker)
+//   dec/binds/wraps/arena/wf  texture cache during the previous render
+//   W=/R= FB_W_SOF1/FB_R_SOF1, XC=/YC= FB_X_CLIP/FB_Y_CLIP raw, LS= line stride
+//               in bytes, RB= REGION_BASE, BGT= ISP_BACKGND_T
+// Flags: EMPTY/RET/GONE/JUMP (same role), SKIP, DEC, SLOW, ARENA, and VFB = a
+// VRAM blit AND a 3D present in the same interval (the round-1 flicker).
+// Printed: the first 20 passes, 4 consecutive passes at the start of every
+// 120-pass window (SAMPLE: both passes of a pair with their registers), every
+// anomalous pass (first 300, then every 10th) with [TOYRD] header detail under
+// the first 80, and a [TOYR] WIN summary every 120 passes.
+#define TOYR_MAX      128   // distinct strip headers kept per pass
+#define TOYR_HT       256   // hash slots (power of two, <= 50% load)
+#define TOYR_ROLES    2     // PARAM_BASE contexts tracked at once (LRU)
+#define TOYR_DETAIL   4     // [TOYRD] lines per kind under an anomaly line
+#define TOYR_BASELINE 20    // passes always printed
+#define TOYR_WINDOW   120   // passes per WIN summary
+#define TOYR_SAMPLE   4     // consecutive passes printed at the start of each window
+
+struct ToyrEnt { u32 h, pcw, tsp, tcw, isp, n, verts, lt, tex; };
+struct ToyrFrame
+{
+  u32 strips, verts, nent, ent_lost;
+  u32 cs[4], cv[4];
+  ToyrEnt e[TOYR_MAX];
+  u16 ht[TOYR_HT];                // entry index + 1, 0 = empty slot
+};
+struct ToyrRole
+{
+  u32 pb;                         // PARAM_BASE & 0xF00000 of this context
+  u32 n;                          // passes recorded (0 = slot free)
+  u32 last;                       // s_toyr_n when last used (LRU)
+  ToyrFrame f[3];                 // ring: current, previous, the one before
+};
+static ToyrRole s_toyr_role[TOYR_ROLES];
+static u32 s_toyr_n = 0;          // non-RTT passes seen, all roles
+static u32 s_toyr_rtt = 0;        // bit-24 passes seen (not compared)
+static u32 s_toyr_lines = 0;      // anomaly lines printed so far
+
+static int toyr_find(const ToyrFrame *f, u32 h)
+{
+  u32 s = (h >> 7) & (TOYR_HT - 1);
+  for (u32 k = 0; k < TOYR_HT; k++)
+  {
+    const u32 v = f->ht[s];
+    if (!v) return -1;
+    if (f->e[v - 1].h == h) return (int)v - 1;
+    s = (s + 1) & (TOYR_HT - 1);
+  }
+  return -1;
+}
+
+// Entry index for h, adding it when absent (fresh = true, caller fills the entry).
+// -1 = table full (counted in ent_lost).
+static int toyr_add(ToyrFrame *f, u32 h, bool &fresh)
+{
+  u32 s = (h >> 7) & (TOYR_HT - 1);
+  fresh = false;
+  for (u32 k = 0; k < TOYR_HT; k++)
+  {
+    const u32 v = f->ht[s];
+    if (!v)
+    {
+      if (f->nent >= TOYR_MAX) { f->ent_lost++; return -1; }
+      f->ht[s] = (u16)(f->nent + 1);
+      fresh = true;
+      return (int)f->nent++;
+    }
+    if (f->e[v - 1].h == h) return (int)v - 1;
+    s = (s + 1) & (TOYR_HT - 1);
+  }
+  f->ent_lost++;
+  return -1;
+}
+
+static void toyr_print_ent(const char *what, const ToyrEnt *e)
+{
+  TSP ts; ts.full = e->tsp;
+  if (e->tex)
+  {
+    TCW tc; tc.full = e->tcw;
+    printf("[TOYRD] %-4s %s n=%3u v=%4u tex addr=%06X fmt=%d vq=%d mip=%d scan=%d stride=%d %dx%d "
+           "src=%u dst=%u shad=%u usea=%u | pcw=%08X isp=%08X tsp=%08X tcw=%08X\n",
+           what, e->lt == 0 ? "OP" : e->lt == 2 ? "TR" : e->lt == 4 ? "PT" : "MV",
+           e->n, e->verts, (u32)((tc.NO_PAL.TexAddr << 3) & VRAM_MASK),
+           (int)tc.NO_PAL.PixelFmt, (int)tc.NO_PAL.VQ_Comp, (int)tc.NO_PAL.MipMapped,
+           (int)tc.NO_PAL.ScanOrder, (int)tc.NO_PAL.StrideSel, 8 << ts.TexU, 8 << ts.TexV,
+           (unsigned)ts.SrcInstr, (unsigned)ts.DstInstr, (unsigned)ts.ShadInstr,
+           (unsigned)ts.UseAlpha, e->pcw, e->isp, e->tsp, e->tcw);
+  }
+  else
+    printf("[TOYRD] %-4s %s n=%3u v=%4u untextured src=%u dst=%u shad=%u usea=%u "
+           "| pcw=%08X isp=%08X tsp=%08X\n",
+           what, e->lt == 0 ? "OP" : e->lt == 2 ? "TR" : e->lt == 4 ? "PT" : "MV",
+           e->n, e->verts, (unsigned)ts.SrcInstr, (unsigned)ts.DstInstr,
+           (unsigned)ts.ShadInstr, (unsigned)ts.UseAlpha, e->pcw, e->isp, e->tsp);
+}
+
+// StartRender exits taken since the last call, as "name+name" ("none" if none).
+// render_path_dump() may zero s_sr_path behind our back: a counter below its
+// snapshot counts from zero.
+static void toyr_paths(char *out, u32 sz, u32 *snap)
+{
+  u32 len = 0;
+  out[0] = 0;
+  for (u32 i = 0; i < SR_PATHS; i++)
+  {
+    const u32 now = s_sr_path[i];
+    const u32 d = (now >= snap[i]) ? now - snap[i] : now;
+    snap[i] = now;
+    if (d && len + 2 < sz)
+    {
+      const int w = snprintf(out + len, sz - len, "%s%s", len ? "+" : "", s_sr_name[i]);
+      if (w > 0) len += (u32)w;
+      if (len >= sz) len = sz - 1;
+    }
+  }
+  if (!out[0]) snprintf(out, sz, "none");
+}
+
+// Called at the top of StartRender_inner, before any path that returns.
+static void toyr_census_pass()
+{
+  if (0) // OFF (2026-11-10): answered; flip with the ARMED line in InitRenderer
+  {
+    // Counters of other subsystems, sampled so each line shows what happened
+    // SINCE the previous pass (= during the previous render and the vblank).
+    static u64 p_t = 0;
+    static u32 p_vbl = 0, p_fc = 0, p_dec = 0, p_binds = 0, p_drawn = 0, p_skip = 0;
+    static u32 p_vfb = 0, p_cmp = 0, p_gate = 0, p_rep = 0;
+    static u32 p_snap[SR_PATHS];
+    static bool p_arena = true;
+    // Window accumulators (reset by the WIN summary).
+    static u32 w_n = 0, w_rtt = 0, w_vh[4] = { 0, 0, 0, 0 };
+    static u32 w_smin = 0xFFFFFFFFu, w_smax = 0;
+    static u32 w_dec = 0, w_decmax = 0, w_vfb = 0, w_cmp = 0, w_gate = 0, w_fc = 0, w_rep = 0;
+    static u32 w_an[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }; // empty ret gone jump skip dec slow vfb
+    static double w_dt_min = 1e9, w_dt_max = 0.0, w_dt_sum = 0.0;
+
+    const u64 now = TET_TICKS();
+    const u32 vbl_d   = s_toyr_vbl - p_vbl;
+    const u32 fc_d    = (u32)FrameCount - p_fc;   // SPG.cpp zeroes FrameCount once a second
+    const u32 dec_d   = s_tet_dec - p_dec;
+    const u32 binds_d = s_tet_binds - p_binds;
+    const u32 drawn_d = s_tet_drawn - p_drawn;
+    const u32 skip_d  = s_sr_path[SR_SKIPPED] >= p_skip ? s_sr_path[SR_SKIPPED] - p_skip : s_sr_path[SR_SKIPPED];
+    const u32 vfb_d   = s_toyr_vfb - p_vfb;
+    const u32 cmp_d   = s_toyr_cmp - p_cmp;
+    const u32 gate_d  = s_toyr_gate - p_gate;
+    const u32 rep_d   = s_toyr_vrep - p_rep;
+    const double dt   = p_t ? tet_ms(now - p_t) : 0.0;
+    char prev_path[64];
+    toyr_paths(prev_path, sizeof(prev_path), p_snap);
+    p_t = now; p_vbl = s_toyr_vbl; p_fc = (u32)FrameCount; p_dec = s_tet_dec;
+    p_binds = s_tet_binds; p_drawn = s_tet_drawn; p_skip = s_sr_path[SR_SKIPPED];
+    p_vfb = s_toyr_vfb; p_cmp = s_toyr_cmp; p_gate = s_toyr_gate; p_rep = s_toyr_vrep;
+    w_vfb += vfb_d; w_cmp += cmp_d; w_gate += gate_d; w_rep += rep_d;
+    if (fc_d < 64) w_fc += fc_d;   // skip the once-a-second FrameCount reset
+
+    // Render-to-texture passes are separate renders with their own geometry;
+    // counted only, never compared.
+    if (FB_W_SOF1 & 0x1000000)
+    {
+      s_toyr_rtt++; w_rtt++;
+      return;
+    }
+
+    // Role = the PARAM_BASE context; a new one takes a free slot or the LRU one.
+    const u32 pb = PARAM_BASE & 0xF00000;
+    int ri = -1;
+    for (int i = 0; i < TOYR_ROLES; i++)
+      if (s_toyr_role[i].n && s_toyr_role[i].pb == pb) { ri = i; break; }
+    if (ri < 0)
+    {
+      for (int i = 0; i < TOYR_ROLES; i++)
+      {
+        if (s_toyr_role[i].n == 0) { ri = i; break; }
+        if (ri < 0 || s_toyr_role[i].last < s_toyr_role[ri].last) ri = i;
+      }
+      s_toyr_role[ri].pb = pb;
+      s_toyr_role[ri].n = 0;
+    }
+    ToyrRole *R = &s_toyr_role[ri];
+    R->last = s_toyr_n + 1;
+
+    const u32 idx = R->n % 3;
+    ToyrFrame *f = &R->f[idx];
+    memset(f->ht, 0, sizeof(f->ht));
+    f->strips = f->verts = f->nent = f->ent_lost = 0;
+    for (int i = 0; i < 4; i++) f->cs[i] = f->cv[i] = 0;
+
+    // Same walk as tet_census_pass(): count < 0 marks a new param header.
+    {
+      const VertexList *l   = lists;
+      const PolyParam  *mod = listModes;
+      const PolyParam  *cur = mod;
+      for (; l != curLST; l++)
+      {
+        s32 c = l->count;
+        if (c < 0)
+          cur = mod++;
+        c &= 0x7FFF;
+
+        const u32 lt = cur->pcw.ListType & 7;
+        const int cl = (lt == 0) ? 0 : (lt == 2) ? 1 : (lt == 4) ? 2 : 3;
+        f->strips++;  f->verts += (u32)c;
+        f->cs[cl]++;  f->cv[cl] += (u32)c;
+
+        const u32 pcw = cur->pcw.full, tsp = cur->tsp.full, tcw = cur->tcw.full, isp = cur->isp.full;
+        u32 h = pcw * 2654435761u;
+        h = (h ^ (h >> 15)) + tsp * 2246822519u;
+        h = (h ^ (h >> 13)) + tcw * 3266489917u;
+        h = (h ^ (h >> 16)) + isp * 668265263u;
+        h ^= h >> 15;
+        bool fresh;
+        const int ei = toyr_add(f, h, fresh);
+        if (ei >= 0)
+        {
+          ToyrEnt *e = &f->e[ei];
+          if (fresh)
+          {
+            e->h = h; e->pcw = pcw; e->tsp = tsp; e->tcw = tcw; e->isp = isp;
+            e->n = 0; e->verts = 0; e->lt = lt; e->tex = cur->pcw.Texture ? 1u : 0u;
+          }
+          e->n++; e->verts += (u32)c;
+        }
+      }
+    }
+
+    const ToyrFrame *p1 = (R->n >= 1) ? &R->f[(idx + 2) % 3] : 0;
+    const ToyrFrame *p2 = (R->n >= 2) ? &R->f[(idx + 1) % 3] : 0;
+    u32 e_new = 0, e_gone = 0, e_ret = 0, e_chg = 0;
+    const ToyrEnt *ret_e[TOYR_DETAIL], *gone_e[TOYR_DETAIL];
+    u32 ret_n = 0, gone_n = 0;
+    if (p1)
+    {
+      for (u32 i = 0; i < f->nent; i++)
+      {
+        const ToyrEnt *e = &f->e[i];
+        const int j = toyr_find(p1, e->h);
+        if (j < 0)
+        {
+          e_new++;
+          if (p2 && toyr_find(p2, e->h) >= 0)
+          {
+            e_ret++;
+            if (ret_n < TOYR_DETAIL) ret_e[ret_n++] = e;
+          }
+        }
+        else if (p1->e[j].n != e->n)
+          e_chg++;
+      }
+      for (u32 i = 0; i < p1->nent; i++)
+        if (toyr_find(f, p1->e[i].h) < 0)
+        {
+          e_gone++;
+          if (gone_n < TOYR_DETAIL) gone_e[gone_n++] = &p1->e[i];
+        }
+    }
+    R->n++;
+    s_toyr_n++;
+    const u32 pass_no = s_toyr_n;
+
+    // Anomaly flags (geometry ones against the same role only).
+    const bool a_empty = p1 && f->strips == 0 && p1->strips > 0;
+    const bool a_ret   = e_ret > 0;
+    const bool a_gone  = p1 && e_gone >= 3 && e_gone * 4 >= p1->nent;
+    const bool a_jump  = p1 && p1->verts >= 200 &&
+                         (f->verts * 10 < p1->verts * 7 || f->verts * 10 > p1->verts * 14);
+    const bool a_skip  = skip_d > 0;
+    const bool a_dec   = dec_d >= 16;
+    const bool a_dt    = dt > 70.0;
+    const bool a_vfb   = vfb_d > 0 && fc_d > vfb_d && fc_d < 64; // VRAM blit + 3D present together
+    const bool arena_changed = (s_plus_arena_ok != p_arena);
+    p_arena = s_plus_arena_ok;
+    const bool anomaly = a_empty || a_ret || a_gone || a_jump || a_skip || a_dec || a_dt ||
+                         a_vfb || arena_changed;
+
+    // Window accumulators.
+    w_n++;
+    w_vh[vbl_d > 3 ? 3 : vbl_d]++;
+    if (f->strips < w_smin) w_smin = f->strips;
+    if (f->strips > w_smax) w_smax = f->strips;
+    w_dec += dec_d; if (dec_d > w_decmax) w_decmax = dec_d;
+    if (dt > 0.0)
+    {
+      if (dt < w_dt_min) w_dt_min = dt;
+      if (dt > w_dt_max) w_dt_max = dt;
+      w_dt_sum += dt;
+    }
+    w_an[0] += a_empty; w_an[1] += a_ret; w_an[2] += a_gone; w_an[3] += a_jump;
+    w_an[4] += a_skip;  w_an[5] += a_dec; w_an[6] += a_dt;   w_an[7] += a_vfb;
+
+    bool printed = false;
+    const bool sample = ((pass_no - 1) % TOYR_WINDOW) < TOYR_SAMPLE;
+    bool want = (pass_no <= TOYR_BASELINE) || sample;
+    bool detail = false;
+    if (anomaly)
+    {
+      s_toyr_lines++;
+      if (s_toyr_lines <= 300 || (s_toyr_lines % 10) == 0) want = true;
+      if (s_toyr_lines <= 80  || (s_toyr_lines % 10) == 0) detail = true;
+    }
+    if (want)
+    {
+      char fl[80]; fl[0] = 0;
+      if (a_empty) strcat(fl, " EMPTY");
+      if (a_ret)   strcat(fl, " RET");
+      if (a_gone)  strcat(fl, " GONE");
+      if (a_jump)  strcat(fl, " JUMP");
+      if (a_skip)  strcat(fl, " SKIP");
+      if (a_dec)   strcat(fl, " DEC");
+      if (a_dt)    strcat(fl, " SLOW");
+      if (a_vfb)   strcat(fl, " VFB");
+      if (arena_changed) strcat(fl, " ARENA");
+      if (sample && !anomaly) strcat(fl, " sample");
+      printf("[TOYR] #%u role=%d PB=%06X prev=%s fc=%u(+%u) vbl=+%u vfb=+%u cmp=+%u gate=+%u rep=+%u dt=%.1fms%s"
+             " | strips=%u verts=%u OP %u/%u TR %u/%u PT %u/%u MV %u/%u"
+             " | hdr=%u new=%u gone=%u ret=%u chg=%u lost=%u | dec=%u binds=%u wraps=%u arena=%d wf=%u"
+             " | skip=%u drawn=%u rtt=%u | W=%08X R=%08X XC=%08X YC=%08X LS=%u RB=%08X BGT=%08X\n",
+             pass_no, ri, pb, prev_path, (u32)FrameCount, fc_d, vbl_d, vfb_d, cmp_d, gate_d,
+             rep_d, dt, fl[0] ? fl : "",
+             f->strips, f->verts, f->cs[0], f->cv[0], f->cs[1], f->cv[1], f->cs[2], f->cv[2],
+             f->cs[3], f->cv[3], f->nent, e_new, e_gone, e_ret, e_chg, f->ent_lost,
+             dec_d, binds_d, g_texc_wraps_frame, s_plus_arena_ok ? 1 : 0, s_plus_wrap_frames,
+             skip_d, drawn_d, s_toyr_rtt, (u32)FB_W_SOF1, (u32)FB_R_SOF1,
+             (u32)FB_X_CLIP.full, (u32)FB_Y_CLIP.full, (u32)((FB_W_LINESTRIDE & 0x1FF) * 8),
+             (u32)REGION_BASE, (u32)ISP_BACKGND_T);
+      printed = true;
+      if (detail)
+      {
+        for (u32 i = 0; i < ret_n; i++)  toyr_print_ent("RET",  ret_e[i]);
+        for (u32 i = 0; i < gone_n; i++) toyr_print_ent("GONE", gone_e[i]);
+      }
+    }
+
+    if (w_n >= TOYR_WINDOW)
+    {
+      printf("[TOYR] WIN passes=%u rtt=%u | vbl/pass 0:%u 1:%u 2:%u 3+:%u | dt min/avg/max=%.1f/%.1f/%.1f ms"
+             " | strips min/max=%u/%u | presented=%u vram_blits=%u composed=%u gated=%u replaced_unseen=%u"
+             " | anomalies empty=%u ret=%u gone=%u jump=%u skip=%u dec=%u slow=%u vfb=%u"
+             " | dec sum=%u max=%u | presets: tex_cache=%d frameskip=%d render_delay=%d split_screen=%d"
+             " ta_ctx_fix=%d ta_arena_fix=%d vbl_fb_fix=%d vbl_flip_fix=%d async=%d arena_carries=%u\n",
+             w_n, w_rtt, w_vh[0], w_vh[1], w_vh[2], w_vh[3],
+             w_dt_min > 1e8 ? 0.0 : w_dt_min, w_n ? w_dt_sum / (double)w_n : 0.0, w_dt_max,
+             w_smin == 0xFFFFFFFFu ? 0u : w_smin, w_smax, w_fc, w_vfb, w_cmp, w_gate, w_rep,
+             w_an[0], w_an[1], w_an[2], w_an[3], w_an[4], w_an[5], w_an[6], w_an[7],
+             w_dec, w_decmax, get_texture_cache_preset(), get_frameskip_preset(),
+             get_render_delay_preset(), get_split_screen_preset(), get_ta_ctx_fix_preset(),
+             get_ta_arena_fix_preset(), get_vbl_fb_fix_preset(), get_vbl_flip_fix_preset(),
+             get_async_render_preset(), s_arena_carries);
+      printed = true;
+      w_n = w_rtt = 0;
+      w_rep = 0;
+      w_vh[0] = w_vh[1] = w_vh[2] = w_vh[3] = 0;
+      w_smin = 0xFFFFFFFFu; w_smax = 0;
+      w_dec = w_decmax = w_vfb = w_cmp = w_gate = w_fc = 0;
+      for (int i = 0; i < 8; i++) w_an[i] = 0;
+      w_dt_min = 1e9; w_dt_max = 0.0; w_dt_sum = 0.0;
+    }
+    if (printed)
+      fflush(stdout); // fully buffered file on the SD card: a power-cycle loses the tail otherwise
+  }
+}
+
+// The real STARTRENDER handler. StartRender() (after ResetRenderer) wraps it
+// for TA_CTX_FIX(): it may present the buffer as ending at a TA_LIST_INIT mark.
+static void StartRender_inner()
 {
   u32 VtxCnt = curVTX - vertices;
   VertexCount += VtxCnt;
@@ -12122,8 +14178,12 @@ void StartRender()
 #endif
 
 #if SCENE_DEBUG_LOG
-  scene_dump_pass(); // same rule: must run BEFORE any path below returns
+  if (g_scene_log_cached)
+    scene_dump_pass(); // same rule: must run BEFORE any path below returns
 #endif
+
+  tet_census_pass(); // [TET] Sega Tetris slowdown probe; same rule, runs before any return
+  toyr_census_pass(); // [TOYR] Toy Racer flicker census; same rule, runs before any return
 
   const int rd_mode = get_render_delay_preset();
   if (rd_mode == 1)
@@ -12220,7 +14280,7 @@ void StartRender()
       s_rtt_w = rtt_w;           // always, 0,0)
       s_rtt_h = rtt_h;
       s_rtt_pass = true;
-      { const u64 _rt0 = PERF_TICKS(); const u32 _fpg0 = g_fp.gxw; DoRender(); RenderTicks += PERF_TICKS() - _rt0; g_fp.gxw_rend += g_fp.gxw - _fpg0; }
+      { const u64 _rt0 = PERF_TICKS(); const u32 _fpg0 = g_fp.gxw; DoRender(); { const u64 _rd = PERF_TICKS() - _rt0; RenderTicks += _rd; TET_REND_DONE(_rd); } g_fp.gxw_rend += g_fp.gxw - _fpg0; }
       s_rtt_pass = false;
       s_sr_path[SR_RTT_RENDER]++;
       return; // not a presented frame: no FrameCount++, display untouched
@@ -12292,6 +14352,7 @@ void StartRender()
         VIDEO_Flush();
         wii_audio_frame();
         // VIDEO_WaitVSync() // Not necessary here (don't block the SH4 thread)
+        s_vbl_3d_present = true; // VBL_FB_FIX(): a 3D frame just went out
         FrameCount++;
         s_sr_path[SR_2D_AFTER_3D]++;
         return;
@@ -12363,9 +14424,8 @@ void StartRender()
       // Landing on ground a pass of the frame in progress already covered means
       // that frame is finished and this pass belongs to the next one. That is
       // what ends the frame for a game whose viewports don't tile the canvas.
-      if (s_cmp_active &&
-          !(dy0 > s_cmp_cov_y1 || dy1 < s_cmp_cov_y0 ||
-            (s32)wx0 > s_cmp_cov_x1 || (s32)wx1 < s_cmp_cov_x0))
+      // A shared boundary line is not "covered ground" (see the helper).
+      if (split_pass_overlaps_frame((s32)wx0, dy0, (s32)wx1, dy1))
         split_compose_present();
 
       if (!s_cmp_active)
@@ -12378,17 +14438,17 @@ void StartRender()
         s_cmp_base     = FB_W_SOF1 & VRAM_MASK;
         s_cmp_passes   = 0;
         s_cmp_skip     = ShouldSkipFrame();
-        s_cmp_cov_x0   = 0x7FFF; s_cmp_cov_y0 = 0x7FFF;
-        s_cmp_cov_x1   = -1;     s_cmp_cov_y1 = -1;
+        s_cmp_rc_n     = 0;
         s_cmp_cov_area = 0;
         shift = 0; dy0 = (s32)wy0; dy1 = (s32)wy1;
       }
 
       s_cmp_passes++;
-      if ((s32)wx0 < s_cmp_cov_x0) s_cmp_cov_x0 = (s32)wx0;
-      if ((s32)wx1 > s_cmp_cov_x1) s_cmp_cov_x1 = (s32)wx1;
-      if (dy0 < s_cmp_cov_y0) s_cmp_cov_y0 = dy0;
-      if (dy1 > s_cmp_cov_y1) s_cmp_cov_y1 = dy1;
+      if (s_cmp_rc_n < CMP_MAX_RECTS)
+      {
+        s32 *r = s_cmp_rc[s_cmp_rc_n++];
+        r[0] = (s32)wx0; r[1] = dy0; r[2] = (s32)wx1; r[3] = dy1;
+      }
       s_cmp_cov_area += (u32)(wx1 - wx0 + 1) * (u32)(dy1 - dy0 + 1);
 
       if (s_cmp_skip)
@@ -12402,7 +14462,7 @@ void StartRender()
       s_cmp_dy0 = (u32)dy0; s_cmp_dy1 = (u32)dy1;
       s_cmp_shift_y = (float)shift;
       s_cmp_pass = true;
-      { const u64 _rt0 = PERF_TICKS(); const u32 _fpg0 = g_fp.gxw; DoRender(); RenderTicks += PERF_TICKS() - _rt0; g_fp.gxw_rend += g_fp.gxw - _fpg0; }          // draws into the band; no copy, no present
+      { const u64 _rt0 = PERF_TICKS(); const u32 _fpg0 = g_fp.gxw; DoRender(); { const u64 _rd = PERF_TICKS() - _rt0; RenderTicks += _rd; TET_REND_DONE(_rd); } g_fp.gxw_rend += g_fp.gxw - _fpg0; }          // draws into the band; no copy, no present
       s_cmp_pass = false;
       s_cmp_scissor_on = false;
 
@@ -12435,7 +14495,7 @@ void StartRender()
   if(DEBUG_MESSAGE() || LOGO_ARMED()) printf("[PATH] 3D: FB_W_SOF1=%08X FB_R_SOF1=%08X VtxCnt=%d lists=%d\n",
     FB_W_SOF1, FB_R_SOF1, VtxCnt, (int)(curLST - lists));
 
-  { const u64 _rt0 = PERF_TICKS(); const u32 _fpg0 = g_fp.gxw; DoRender(); RenderTicks += PERF_TICKS() - _rt0; g_fp.gxw_rend += g_fp.gxw - _fpg0; }
+  { const u64 _rt0 = PERF_TICKS(); const u32 _fpg0 = g_fp.gxw; DoRender(); { const u64 _rd = PERF_TICKS() - _rt0; RenderTicks += _rd; TET_REND_DONE(_rd); } g_fp.gxw_rend += g_fp.gxw - _fpg0; }
 
   FrameCount++;
   s_sr_path[SR_RENDER]++;
@@ -12579,16 +14639,45 @@ struct VertexDecoder
     return ((u32)B << 16) | ((u32)G << 8) | (u32)R;
   }
 
+  // [OVF] DEBUG (2026-11-06, Maximum Speed: far scenery missing). The 38K
+  // vertex cap below calls reset_vtx_state(), which DISCARDS every strip already
+  // collected for the frame (and the dynamic near/far range with it); whatever
+  // the game submits afterwards is all that gets drawn. A scene that is simply
+  // big enough to hit it loses its first half.
+  // OFF: never fired in Maximum Speed (ovf_total=0), safe to re-enable (if(1)).
+  static void dbg_vtx_overflow()
+  {
+    g_dbg_vtx_ovf++;
+    if (0)
+    {
+      if (g_dbg_vtx_ovf <= 30 || (g_dbg_vtx_ovf % 100) == 0)
+      {
+        printf("[OVF] #%u vertex cap hit: vtx=%d/%d strips=%d/%d params=%d TransLST=%d PTLST=%d frame=%u "
+               "-> reset_vtx_state() DROPS the frame collected so far\n",
+               g_dbg_vtx_ovf, (int)(curVTX - vertices), (int)(sizeof(vertices) / sizeof(vertices[0])),
+               (int)(curLST - lists), (int)(sizeof(lists) / sizeof(lists[0])),
+               (int)(curMod - listModes),
+               TransLST ? (int)(TransLST - lists) : -1,
+               PTLST    ? (int)(PTLST    - lists) : -1,
+               (u32)FrameCount);
+        fflush(stdout);
+      }
+    }
+  }
+
   // Polys
 #define glob_param_bdc                 \
   if ((curVTX - vertices) > 38 * 1024) \
+  {                                    \
+    dbg_vtx_overflow();                \
     reset_vtx_state();                 \
+  }                                    \
   global_regd = true;                  \
   curMod->pcw = pp->pcw;               \
   curMod->isp = pp->isp;               \
   curMod->tsp = pp->tsp;               \
   curMod->tcw = pp->tcw;               \
-  if (g_split_screen_cached || g_rtt_keep_cached || SCOPE_DEBUG_LOG || LOGO_DEBUG_LOG) \
+  if (g_split_screen_cached || g_rtt_keep_cached || SCOPE_DEBUG_LOG || LOGO_DEBUG_LOG || g_scene_log_cached) \
     listTileClip[curMod - listModes] = ta_tileclip; \
   /* FOG(): with the offset colour dropped, keep its ALPHA anyway - that is the per-vertex fog coefficient. */ \
   curPolyOffsMask = pp->pcw.Offset ? (g_offset_color_fix_cached ? 0xFFFFFFFFu : (g_fog_cached ? 0xFF000000u : 0u)) : 0u;
@@ -12650,10 +14739,26 @@ struct VertexDecoder
   __forceinline static void StartPolyStrip()
   {
     curLST->ptr = curVTX;
+    g_ta_strip_open = true; // TA_ARENA_FIX(): reset_vtx_state() carries it
   }
 
   __forceinline static void EndPolyStrip()
   {
+    g_ta_strip_open = false;
+    // TA_ARENA_FIX(): record the strip only if its count is one the draw loop
+    // can walk (0..0x7FFF, its flagged-count mask) and both arenas still have
+    // a slot after this one. The last lists[]/listModes[] slot is never
+    // advanced past, so StartPolyStrip / glob_param_bdc always write in bounds.
+    if (g_ta_arena_cached)
+    {
+      const s32 n = (s32)(curVTX - curLST->ptr);
+      if (g_ta_full || (u32)n > 0x7FFFu || curLST >= lists + TA_LST_N - 1 ||
+          (global_regd && curMod >= listModes + TA_MOD_N - 1))
+      {
+        ta_strip_drop(n);
+        return;
+      }
+    }
     curLST->count = (curVTX - curLST->ptr);
     if (global_regd)
     {
@@ -12687,6 +14792,13 @@ struct VertexDecoder
 #define vert_base(dst, _x, _y, _z) /*VertexCount++;*/         \
   float _safe_z = (_z >= g_vert_z_clamp) ? _z : g_vert_z_clamp; \
   float W = 1.0f / _safe_z;                                   \
+  /* [DEPTH] debug: raw 1/W census, OFF (if(0)), see the [DEPTH] line. */ \
+  if (0)                                                      \
+  {                                                           \
+    if (!(_z >= 0.0001f))  g_dbg_z_lt4++;                     \
+    if (!(_z >= 0.00001f)) g_dbg_z_lt5++;                     \
+    if (!(_z > 0.0f))      g_dbg_z_zero++;                    \
+  }                                                           \
   /* INF_VTX: NaN/negative 1/W were clamped above, so W is 0 */\
   /* only for 1/W = +inf. Flag the frame; the strip loop cuts */\
   /* such vertices out (it scans only flagged frames). */     \
@@ -12704,7 +14816,12 @@ struct VertexDecoder
   curVTX[dst].z = W; /*Linearly scaled later*/
 
   // Poly Vertex handlers
-#define vert_cvt_base vert_base(0, vtx->xyz[0], vtx->xyz[1], vtx->xyz[2])
+  // TA_ARENA_FIX(): every poly vertex handler (all 15 types; the 64-byte ones
+  // in their A half) starts here, so this is the one vertex-arena stop for
+  // polys. g_ta_vtx_stop is 0xFFFFFFFF with the preset off: never taken.
+#define vert_cvt_base \
+  if ((u32)curVTX > g_ta_vtx_stop) ta_vtx_full(); \
+  vert_base(0, vtx->xyz[0], vtx->xyz[1], vtx->xyz[2])
 
   // Handlers for various PVR vertex types (Packed color, Float color, Intensity, etc.)
   //(Non-Textured, Packed Color)
@@ -12932,7 +15049,10 @@ static void AppendSpriteVertex0B(TA_Sprite0B* sv)
   // Sprites are converted to 4-vertex triangle strips.
   __forceinline static void AppendSpriteVertexA(TA_Sprite1A *sv)
   {
-    
+    // TA_ARENA_FIX(): a sprite writes curVTX[0..3] across A and B, and the
+    // stop leaves exactly 4 slots after it.
+    if ((u32)curVTX > g_ta_vtx_stop)
+      ta_vtx_full();
     StartPolyStrip();
     curVTX[0].col = curSpriteCol;
     curVTX[1].col = curSpriteCol;
@@ -12971,6 +15091,15 @@ static void AppendSpriteVertex0B(TA_Sprite0B* sv)
     //			VertexCount+=4;
 
     // EndPolyStrip();
+    g_ta_strip_open = false;
+    // TA_ARENA_FIX(): same arena checks as EndPolyStrip (the count is always 4).
+    if (g_ta_arena_cached &&
+        (g_ta_full || curLST >= lists + TA_LST_N - 1 ||
+         (global_regd && curMod >= listModes + TA_MOD_N - 1)))
+    {
+      ta_strip_drop((s32)(curVTX - curLST->ptr));
+      return;
+    }
     curLST->count = 4;
     if (global_regd)
     {
@@ -13021,10 +15150,14 @@ static void AppendSpriteVertex0B(TA_Sprite0B* sv)
   __forceinline static void ListInit()
   {
   // reset_vtx_state();
+    // ta.h drops StripStarted here without an EndPolyStrip: no strip is open
+    // any more, so reset_vtx_state() must not carry one (TA_ARENA_FIX()).
+    g_ta_strip_open = false;
   }
   __forceinline static void SoftReset()
   {
   // reset_vtx_state();
+    g_ta_strip_open = false; // same as ListInit
   }
 };
 // Setup related
@@ -13094,12 +15227,78 @@ bool InitRenderer()
   fflush(stdout);
 #endif
 #if SCENE_DEBUG_LOG
-  // If this line is missing from ndclog.txt the build did not pick up
-  // SCENE_DEBUG_LOG and there is no point looking for [SCN] lines.
-  printf("[SCN] scene pass logger ARMED (burst=%d, quiet=%d passes, heartbeat=%d)\n",
-         SCN_BURST, SCN_QUIET_PASSES, SCN_HEARTBEAT);
-  fflush(stdout);
+  // If this line is missing from ndclog.txt, scene_log was OFF at boot (menu
+  // row SCENE LOG on page 8 LOGS, or scene_log=on in game_presets.cfg) and
+  // there is no point looking for [SCN] lines.
+  if (SCENE_LOG())
+  {
+    printf("[SCN] scene pass logger ARMED (burst=%d, quiet=%d passes, heartbeat=%d)\n",
+           SCN_BURST, SCN_QUIET_PASSES, SCN_HEARTBEAT);
+    fflush(stdout);
+  }
 #endif
+  // [P4] palette-texture decode census (Super Puzzle Fighter: 4bpp_optimized /
+  // ci4_fast collapse the FPS, i4_stub is fine). OFF (2026-11-13): answered, see
+  // the [P4] header above SetTextureParams() -> PAL_STRIDE_FIX(). Flip with
+  // p4_render_tick(), p4_bind() and p4_decoded().
+  if (0)
+  {
+    printf("[P4] palette-texture census ARMED ([P4] 4bpp/8bpp window every %d renders when a palette "
+           "texture was bound; [P4D] per decode: first %d per kind, then every 100th; "
+           "4bpp=%d 8bpp=%d tex_cache=%d)\n",
+           P4_WINDOW, P4_DETAIL, get_4bpp_preset(), get_8bpp_preset(), get_texture_cache_preset());
+    fflush(stdout);
+  }
+  // [TET] Sega Tetris slowdown probe: if this line is missing from ndclog.txt
+  // the build did not pick it up. Off with tet_census_pass() (if(0)); flip both together.
+  if (0)
+  {
+    printf("[TET] census ARMED (report every %d passes: [TET] time split + heaviest pass + fill, "
+           "[TETS] by state, [TETT] by texture)\n", TET_WINDOW);
+    fflush(stdout);
+  }
+  // If this line is missing from ndclog.txt the build did not pick up the
+  // [DEPTH]/[OVF] census (DoRender + glob_param_bdc), and there is nothing to look for.
+  // OFF with the census itself (if(0)); flip both together.
+  if (0)
+  {
+    printf("[DEPTH] census ARMED ([DEPTH] first 6 renders then every 120th; [OVF] on every 38K vertex-cap wipe)\n");
+    fflush(stdout);
+  }
+  // [TOYR] Toy Racer flicker census (toyr_census_pass, StartRender_inner): if this
+  // line is missing from ndclog.txt the build did not pick it up. Flip with it.
+  if (0)
+  {
+    printf("[TOYR] census ARMED v2 (per PARAM_BASE role; first %d passes, %d-pass SAMPLE every %d, "
+           "anomalies EMPTY/RET/GONE/JUMP/SKIP/DEC/SLOW/VFB/ARENA, [TOYRD] detail under the first 80; "
+           "[TOYR] WIN summary every %d passes; vbl_fb_fix=%d)\n",
+           TOYR_BASELINE, TOYR_SAMPLE, TOYR_WINDOW, TOYR_WINDOW, get_vbl_fb_fix_preset());
+    fflush(stdout);
+  }
+  // [TACTX] (StartRender wrapper, issue #16 flicker): OFF with tactx_log()
+  // (see there); flip both together.
+  if (0)
+  {
+    printf("[TACTX] ARMED (line per render that finds a TA_LIST_INIT mark or an open strip, "
+           "first 100 then every 50th; ta_ctx_fix=%d)\n", get_ta_ctx_fix_preset());
+    fflush(stdout);
+  }
+  // [VPS] viewport-per-render census (Magforce 2P flicker, vps_census() above
+  // StartRender): OFF with vps_census() (answered, see there); flip both together.
+  if (0)
+  {
+    printf("[VPS] census ARMED (burst of 20 consecutive renders every 400 (40 max), "
+           "[VPS] NEW line per novel clip/SOF1/ctx signature (120 max), WIN every 240 renders)\n");
+    fflush(stdout);
+  }
+  // [MAD] census (DoRender, issue #16): if this line is missing from ndclog.txt
+  // the build did not pick it up. OFF with the census itself; flip both together.
+  if (0)
+  {
+    printf("[MAD] census ARMED ([MAD] line on every render with an anomaly, first 200 then every 10th; "
+           "heartbeat every 120 renders; up to 3 strip dumps per line)\n");
+    fflush(stdout);
+  }
   // Obtain the preferred video mode from the system
   // This will correspond to the settings in the Wii menu
   rmode = VIDEO_GetPreferredMode(NULL);
@@ -13240,6 +15439,9 @@ extern "C" void gxRend_ExitQuiesce(void)
 {
   GX_AbortFrame();
   s_gx_pending  = false;
+  s_gx_pending_vf = false;
+  s_gx_pending_due = false;
+  s_vf_pending  = false;
   s_gx_done_irq = false;
 }
 
@@ -13254,6 +15456,350 @@ void ResetRenderer(bool Manual)
   tex_cache_init(); // clear texture cache on reset
   VertexCount = 0;
   FrameCount = 0;
+}
+
+// ── TA_CTX_FIX(): StartRender() wrapper ─────────────────────────────────────
+// [TACTX] DEBUG (2026-11-09, issue #16 flicker). TEMPORARY, on for the test
+// round: one line per StartRender() that finds a TA_LIST_INIT mark or a strip
+// still open (first 100, then every 50th), saying which context the render
+// asked for (PARAM_BASE), which one the TA is building (TA_ISP_BASE at the last
+// list init), how much data sits before/after the mark, and what was done.
+// "SPLIT" = the fix acted. "SAME-CTX" / "NO-INIT" while the flicker is on screen
+// = the theory does not cover this game. Flip if(1) -> if(0) here and in
+// InitRenderer's ARMED line once it has answered.
+static u32 s_tactx_lines = 0, s_tactx_split = 0, s_tactx_same = 0, s_tactx_noinit = 0;
+static void tactx_log(const char *what, u32 param_ctx, const TaCtxMark &mk,
+                      VertexList *end_lst, Vertex *end_vtx, bool strip_open)
+{
+  // OFF (2026-11-09): answered. Magforce Racing renders PARAM_BASE=000000
+  // while building 400000 on nearly every frame (SPLIT, same=0, noinit=0),
+  // flicker gone with ta_ctx_fix (user-CONFIRMED).
+  // Re-read 2026-11-10 for Toy Racer, OFF again: SPLIT on every frame too
+  // (PARAM_BASE 000000 = a 20-strip list built before the 400000 list init,
+  // 1137 strips after it), same=0 noinit=0 carries=0 -- the split works, the
+  // flicker was VBlank()'s VRAM blit (VBL_FB_FIX). Safe to re-enable: flip
+  // if(0) back to if(1) here and in InitRenderer's ARMED line.
+  if (0)
+  {
+    s_tactx_lines++;
+    if (s_tactx_lines <= 100 || (s_tactx_lines % 50) == 0)
+    {
+      const bool mv = mk.valid;
+      printf("[TACTX] #%u %s frame=%u PARAM_BASE=%06X build_ctx=%06X TA_ISP_BASE=%06X inits=%u "
+             "before: strips=%d vtx=%d | after: strips=%d vtx=%d | strip_open=%d "
+             "| splits=%u same=%u noinit=%u arena_carries=%u\n",
+             s_tactx_lines, what, (u32)FrameCount, (u32)(PARAM_BASE & 0xFFFFFF),
+             g_ta_build_ctx, (u32)(TA_ISP_BASE & 0xFFFFFF), mk.inits,
+             mv ? (int)(mk.lst - lists) : (int)(end_lst - lists),
+             mv ? (int)(mk.vtx - vertices) : (int)(end_vtx - vertices),
+             mv ? (int)(end_lst - mk.lst) : 0, mv ? (int)(end_vtx - mk.vtx) : 0,
+             (int)strip_open, s_tactx_split, s_tactx_same, s_tactx_noinit,
+             s_arena_carries);
+      fflush(stdout);
+    }
+  }
+}
+
+// One list boundary of the new list, moved with it: kept (rebased by `d*`)
+// when it was opened at/after the mark, cleared when it still points at the
+// older data the render just consumed.
+template <class L, class V, class M>
+static void tactx_rebase(L *&lst, V *&vtx, M *&mod, const TaCtxMark &mk)
+{
+  if (lst && lst >= mk.lst)
+  {
+    lst = lists + (lst - mk.lst);
+    vtx = vtx ? vertices + (vtx - mk.vtx) : 0;
+    mod = mod ? listModes + (mod - mk.mod) : 0;
+  }
+  else
+  {
+    lst = 0; vtx = 0; mod = 0;
+  }
+}
+
+// ── [VPS] viewport-per-render census (Magforce Racing 2P flicker) ───────────
+// TEMPORARY (2026-11-11), ON for the test round. Called at the very top of
+// StartRender(), BEFORE the ta_ctx split and whatever split_screen is set to, so
+// it sees what the game really sends: how many renders per vblank, which
+// framebuffer / clip / region each one targets, how the TA list is cut, and
+// which path the PREVIOUS render ended up taking (prev=, from the s_sr_path
+// deltas). Output, all in /ndclog.txt:
+//   [VPS] #n NEW ...  one line per NOVEL register signature (last 16 remembered),
+//                     so entering 2P prints the new shapes whenever that happens
+//   [VPS] #n ...     a burst of 20 consecutive renders every 400 (40 bursts max):
+//                     the SEQUENCE is what shows "view A, view B, view A"
+//   [VPS] WIN ...    every 240 renders: renders-per-vblank histogram
+// Flip if(1) -> if(0) here and in InitRenderer's ARMED line once it has answered.
+static u32 s_vps_n = 0, s_vps_new = 0;
+static u32 s_vps_sig[16], s_vps_sig_n = 0, s_vps_sig_pos = 0;
+static u32 s_vps_last_vbl = 0, s_vps_in_vbl = 0, s_vps_hist[5];
+static u32 s_vps_path_prev[SR_PATHS];
+
+static void vps_census(u32 param_ctx, const TaCtxMark &mk, bool strip_open)
+{
+  // OFF (2026-11-11): answered. Magforce Racing = one render per viewport
+  // (2P: YCLIP 0..255 / 255..543; 3P/4P: quadrants via X+Y clip), same
+  // FB_W_SOF1 per frame, double-buffered 156000/556000, rgn=none. Two compose
+  // bugs found and fixed (shared boundary row = "new frame"; bounding-box
+  // coverage), user-CONFIRMED 2P and 3P/4P. Safe to re-enable: flip if(0) back
+  // to if(1) here and in InitRenderer's ARMED line.
+  if (0)
+  {
+    const u32 n   = s_vps_n++;
+    const u32 vbl = s_toyr_vbl;
+
+    // Renders per vblank: bucket the vblank that just ended (0 = vblank with no
+    // render at all, 4 = four or more).
+    if (n != 0 && vbl != s_vps_last_vbl)
+    {
+      u32 b = s_vps_in_vbl; if (b > 4) b = 4;
+      s_vps_hist[b]++;
+      u32 gap = vbl - s_vps_last_vbl;
+      if (gap > 1) s_vps_hist[0] += (gap - 1 > 1000) ? 1000 : (gap - 1);
+      s_vps_in_vbl = 0;
+    }
+    s_vps_last_vbl = vbl;
+    s_vps_in_vbl++;
+
+    // Previous render's exit path (delta of the dispatch counters).
+    const char *prev[3] = { 0, 0, 0 };
+    u32 np = 0;
+    for (u32 i = 0; i < SR_PATHS; i++)
+    {
+      if (s_sr_path[i] != s_vps_path_prev[i] && np < 3) prev[np++] = s_sr_name[i];
+      s_vps_path_prev[i] = s_sr_path[i];
+    }
+
+    const bool would_split = mk.valid && TA_CTX_FIX() && param_ctx != g_ta_build_ctx &&
+                             rtt_lst_end == 0 && carry_lst_end == 0 && mk.lst > lists;
+    const int  strips = (int)(curLST - lists);
+    const int  vtx    = (int)(curVTX - vertices);
+
+    // Signature over the registers that describe WHERE a render lands.
+    u32 sig = 0x811C9DC5u;
+#define VPS_MIX(x) sig = (sig ^ (u32)(x)) * 0x01000193u
+    VPS_MIX(FB_X_CLIP.full); VPS_MIX(FB_Y_CLIP.full); VPS_MIX(FB_W_SOF1);
+    VPS_MIX(FB_W_LINESTRIDE); VPS_MIX(REGION_BASE); VPS_MIX(param_ctx);
+    VPS_MIX(g_ta_build_ctx); VPS_MIX(would_split); VPS_MIX(strips > 0);
+    VPS_MIX(ta_tileclip); VPS_MIX(FB_R_SOF1);
+#undef VPS_MIX
+    bool is_new = true;
+    for (u32 i = 0; i < s_vps_sig_n; i++)
+      if (s_vps_sig[i] == sig) { is_new = false; break; }
+    if (is_new)
+    {
+      s_vps_sig[s_vps_sig_pos] = sig;
+      s_vps_sig_pos = (s_vps_sig_pos + 1) & 15;
+      if (s_vps_sig_n < 16) s_vps_sig_n++;
+    }
+
+    const bool in_burst = ((n % 400) < 20) && (n / 400) < 40;
+    const bool log_new  = is_new && s_vps_new < 120;
+    if (log_new) s_vps_new++;
+
+    if (in_burst || log_new)
+    {
+      // Region array bounds (self-validating walk, same as the 2P compose code).
+      char rgn[40];
+      u32 rx0, ry0, rx1, ry1;
+      if (split_region_bounds(&rx0, &ry0, &rx1, &ry1))
+        sprintf(rgn, "%u..%u,%u..%u", rx0, rx1, ry0, ry1);
+      else
+        sprintf(rgn, "none");
+
+      // Distinct per-poly user tile clips in the buffer (stored only while
+      // split_screen / a scene log asks for them -- see tcstore). Up to 5: a
+      // 4-way split is 4 viewports + a full-screen HUD clip.
+      u32 tc[5] = { 0, 0, 0, 0, 0 }, tcn = 0;
+      s32 nm = (s32)(curMod - listModes);
+      if (nm > 8 * 1024) nm = 8 * 1024;
+      for (s32 i = 0; i < nm; i++)
+      {
+        const u32 w = listTileClip[i];
+        if (w == 0) continue;
+        u32 k = 0;
+        while (k < tcn && k < 5 && tc[k] != w) k++;
+        if (k == tcn) { if (tcn < 5) tc[tcn] = w; tcn++; }
+      }
+      char tcs[64];
+      {
+        int o = 0;
+        tcs[0] = 0;
+        for (u32 k = 0; k < tcn && k < 5; k++)
+          o += sprintf(tcs + o, k ? ",%08X" : "%08X", tc[k]);
+      }
+
+      // Rects already composed into the frame in progress (SPLIT_COMPOSE).
+      char rcs[112];
+      {
+        int o = 0;
+        rcs[0] = 0;
+        for (u32 k = 0; k < s_cmp_rc_n && k < 4; k++)
+          o += sprintf(rcs + o, "%s%d..%d,%d..%d", k ? ";" : "",
+                       (int)s_cmp_rc[k][0], (int)s_cmp_rc[k][2],
+                       (int)s_cmp_rc[k][1], (int)s_cmp_rc[k][3]);
+        if (s_cmp_rc_n > 4) sprintf(rcs + o, ";+%u", s_cmp_rc_n - 4);
+      }
+
+      const bool mv = mk.valid;
+      printf("[VPS] #%u%s vbl=%u fc=%u pb=%06X isp=%06X bld=%06X mk=%d/%u strips=%d vtx=%d "
+             "pre=%d/%d post=%d/%d open=%d | W_SOF1=%08X R_SOF1=%08X stride=%u "
+             "xc=%u..%u yc=%u..%u rgn@%06X=%s | tcnow=%08X tcpoly=%u[%s] tcstore=%d "
+             "| %s ctxfix=%d scr=%d cmp=%d/%u area=%u rc=[%s] | prev=%s%s%s%s%s\n",
+             n, is_new ? " NEW" : "", vbl, (u32)FrameCount,
+             (u32)(PARAM_BASE & 0xFFFFFF), (u32)(TA_ISP_BASE & 0xFFFFFF), g_ta_build_ctx,
+             (int)mv, mk.inits, strips, vtx,
+             mv ? (int)(mk.lst - lists) : strips, mv ? (int)(mk.vtx - vertices) : vtx,
+             mv ? (int)(curLST - mk.lst) : 0,     mv ? (int)(curVTX - mk.vtx) : 0,
+             (int)strip_open,
+             (u32)FB_W_SOF1, (u32)FB_R_SOF1, (u32)((FB_W_LINESTRIDE & 0x1FF) * 8),
+             (u32)(FB_X_CLIP.full & 0x7FF), (u32)((FB_X_CLIP.full >> 16) & 0x7FF),
+             (u32)(FB_Y_CLIP.full & 0x3FF), (u32)((FB_Y_CLIP.full >> 16) & 0x3FF),
+             (u32)(REGION_BASE & 0xFFFFFF), rgn,
+             ta_tileclip, tcn, tcs, (int)(g_split_screen_cached || g_scene_log_cached),
+             would_split ? "SPLIT" : (!mv ? (strip_open ? "NOINIT" : "NOMARK")
+                                          : (param_ctx == g_ta_build_ctx ? "SAME-CTX" : "NOSPLIT")),
+             get_ta_ctx_fix_preset(), get_split_screen_preset(),
+             (int)s_cmp_active, s_cmp_passes, s_cmp_cov_area, rcs,
+             np ? prev[0] : "none",
+             np > 1 ? "+" : "", np > 1 ? prev[1] : "",
+             np > 2 ? "+" : "", np > 2 ? prev[2] : "");
+      if (log_new || (n % 400) == 19) fflush(stdout);
+    }
+
+    if ((n % 240) == 239)
+    {
+      printf("[VPS] WIN renders=%u vbl=%u | renders-per-vblank: 0:%u 1:%u 2:%u 3:%u 4+:%u | new_shapes=%u\n",
+             n + 1, vbl, s_vps_hist[0], s_vps_hist[1], s_vps_hist[2], s_vps_hist[3],
+             s_vps_hist[4], s_vps_new);
+      for (u32 i = 0; i < 5; i++) s_vps_hist[i] = 0;
+      fflush(stdout);
+    }
+  }
+}
+
+void StartRender()
+{
+  const u32 param_ctx = PARAM_BASE & 0xF00000;
+  const bool strip_open = g_ta_strip_open;
+  const TaCtxMark mk = g_ta_mark;   // reset_vtx_state() drops the global copy
+  vps_census(param_ctx, mk, strip_open);   // [VPS] TEMPORARY, see above
+
+  if (!mk.valid)
+  {
+    if (strip_open)
+    {
+      s_tactx_noinit++;
+      tactx_log("NO-INIT (render mid-list, no TA_LIST_INIT since the last reset)",
+                param_ctx, mk, curLST, curVTX, strip_open);
+    }
+    StartRender_inner();
+    return;
+  }
+
+  // A mark is only taken with RTT_KEEP_LIST / RTT_CARRY_OVERLAY idle, but they
+  // can have started since (an RTT pass between the list init and now).
+  const bool split = TA_CTX_FIX() && param_ctx != g_ta_build_ctx &&
+                     rtt_lst_end == 0 && carry_lst_end == 0 && mk.lst > lists;
+  if (!split)
+  {
+    if (param_ctx == g_ta_build_ctx)
+      s_tactx_same++;
+    tactx_log(param_ctx == g_ta_build_ctx ? "SAME-CTX (legacy: render everything)"
+                                          : "NOT-SPLIT (preset off / RTT keep-carry)",
+              param_ctx, mk, curLST, curVTX, strip_open);
+    StartRender_inner();
+    return;
+  }
+
+  // The new list as it stands: its end cursors and its own list boundaries.
+  VertexList *end_lst = curLST;
+  Vertex     *end_vtx = curVTX;
+  PolyParam  *end_mod = curMod;
+  const bool  end_regd = global_regd;
+  VertexList *n_trans_lst = TransLST, *n_pt_lst = PTLST, *n_op_lst = OpaqueLST;
+  Vertex     *n_trans_vtx = TransVTX, *n_pt_vtx = PT_VTX, *n_op_vtx = OpaqueVTX;
+  PolyParam  *n_trans_mod = TransMod, *n_pt_mod = PT_Mod, *n_op_mod = OpaqueMod;
+  Vertex     *open_ptr = strip_open ? curLST->ptr : 0;
+
+  s_tactx_split++;
+  tactx_log("SPLIT (render the older list only, new list moved to the buffer start)",
+            param_ctx, mk, end_lst, end_vtx, strip_open);
+
+  // Present the buffer as if it ended at the mark.
+  curLST = mk.lst;  curVTX = mk.vtx;  curMod = mk.mod;
+  global_regd = false;
+  TransLST  = mk.trans_lst; TransVTX  = mk.trans_vtx; TransMod  = mk.trans_mod;
+  PTLST     = mk.pt_lst;    PT_VTX    = mk.pt_vtx;    PT_Mod    = mk.pt_mod;
+  OpaqueLST = mk.op_lst;    OpaqueVTX = mk.op_vtx;    OpaqueMod = mk.op_mod;
+  vtx_min_Z = mk.zmin;      vtx_max_Z = mk.zmax;
+
+  const u32 seq0 = g_ta_reset_seq;
+  s_ta_ctx_rendering = true;
+  StartRender_inner();
+  s_ta_ctx_rendering = false;
+
+  if (g_ta_reset_seq == seq0)
+  {
+    // This path kept the buffer (an RTT pass in keep/carry mode, a dropped
+    // bit-24 pass...): put everything back exactly as it was -- legacy.
+    curLST = end_lst;  curVTX = end_vtx;  curMod = end_mod;
+    global_regd = end_regd;
+    TransLST  = n_trans_lst; TransVTX  = n_trans_vtx; TransMod  = n_trans_mod;
+    PTLST     = n_pt_lst;    PT_VTX    = n_pt_vtx;    PT_Mod    = n_pt_mod;
+    OpaqueLST = n_op_lst;    OpaqueVTX = n_op_vtx;    OpaqueMod = n_op_mod;
+    g_ta_mark = mk;
+    return;
+  }
+
+  // The buffer was rewound: move the new list's head to its start. memmove,
+  // every source sits at or above its destination.
+  const s32 nv = (s32)(end_vtx - mk.vtx);
+  const s32 nl = (s32)(end_lst - mk.lst);
+  const s32 nm = (s32)(end_mod - mk.mod);
+  {
+    // +4 vertex slots: a 64-byte vertex / sprite half-written at end_vtx.
+    s32 slots = nv + 4;
+    const s32 room = (s32)((vertices + TA_VTX_N) - mk.vtx);
+    if (slots > room) slots = room;
+    if (slots > 0) memmove(vertices, mk.vtx, (size_t)slots * sizeof(Vertex));
+  }
+  // +1 strip slot (the open strip's ptr) and +1 header slot (a pending header).
+  if (nl + 1 > 0) memmove(lists, mk.lst, (size_t)(nl + 1) * sizeof(VertexList));
+  if (nm + 1 > 0)
+  {
+    memmove(listModes, mk.mod, (size_t)(nm + 1) * sizeof(PolyParam));
+    memmove(listTileClip, listTileClip + (mk.mod - listModes), (size_t)(nm + 1) * sizeof(u32));
+  }
+  curVTX = vertices + nv;
+  curLST = lists + nl;
+  curMod = listModes + nm;
+  global_regd = end_regd;
+  if (strip_open && open_ptr >= mk.vtx)
+    curLST->ptr = vertices + (open_ptr - mk.vtx);
+  else if (strip_open)
+    curLST->ptr = vertices;   // cannot happen (a list init closes strips)
+
+  TransLST = n_trans_lst; TransVTX = n_trans_vtx; TransMod = n_trans_mod;
+  PTLST    = n_pt_lst;    PT_VTX   = n_pt_vtx;    PT_Mod   = n_pt_mod;
+  OpaqueLST = n_op_lst;   OpaqueVTX = n_op_vtx;   OpaqueMod = n_op_mod;
+  tactx_rebase(TransLST,  TransVTX,  TransMod,  mk);
+  tactx_rebase(PTLST,     PT_VTX,    PT_Mod,    mk);
+  tactx_rebase(OpaqueLST, OpaqueVTX, OpaqueMod, mk);
+
+  // The moved vertices are this frame's depth range and inf scan now.
+  for (s32 i = 0; i < nv; i++)
+  {
+    const float W = vertices[i].z;
+    if (!(W > 0.0f))
+      g_inf_vtx_seen = true;
+    if (!g_fixed_depth_cached && W > 0.0f)
+    {
+      if (W < vtx_min_Z) vtx_min_Z = W;
+      if (W > vtx_max_Z) vtx_max_Z = W;
+    }
+  }
 }
 
 // Thread Start
@@ -13278,6 +15824,24 @@ void ListInit()
 {
   TileAccel.ListInit();
   s_rd_list_init = true;   // RENDER_DELAY=FLYCAST: new TA data for the next render
+
+  // TA_CTX_FIX(): mark where the new list starts, with everything needed to
+  // render the data before it on its own. Taken whatever the preset (cheap,
+  // once per list); StartRender() decides. No mark when the buffer holds no
+  // strip, or while RTT_KEEP_LIST / RTT_CARRY_OVERLAY own the buffer layout.
+  g_ta_build_ctx = TA_ISP_BASE & 0xF00000;
+  g_ta_mark.inits++;
+  if (curLST > lists && rtt_lst_end == 0 && carry_lst_end == 0)
+  {
+    g_ta_mark.valid     = true;
+    g_ta_mark.lst       = curLST;    g_ta_mark.vtx    = curVTX;    g_ta_mark.mod    = curMod;
+    g_ta_mark.trans_lst = TransLST;  g_ta_mark.trans_vtx = TransVTX;  g_ta_mark.trans_mod = TransMod;
+    g_ta_mark.pt_lst    = PTLST;     g_ta_mark.pt_vtx    = PT_VTX;    g_ta_mark.pt_mod    = PT_Mod;
+    g_ta_mark.op_lst    = OpaqueLST; g_ta_mark.op_vtx    = OpaqueVTX; g_ta_mark.op_mod    = OpaqueMod;
+    g_ta_mark.zmin      = vtx_min_Z; g_ta_mark.zmax      = vtx_max_Z;
+  }
+  else
+    g_ta_mark.valid = false;
 }
 
 // Soft Reset

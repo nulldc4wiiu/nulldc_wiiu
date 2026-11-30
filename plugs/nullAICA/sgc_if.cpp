@@ -9,7 +9,8 @@ extern u64 AicaVoxTicks;
 extern u32 AicaVoiceSum;
 extern u32 AicaSampleCount;
 
-#if HOST_OS == OS_WII
+// OS_WIIU: gettime() from wiiu/compat/ogc/lwp_watchdog.h (Cafe OS time base).
+#if HOST_OS == OS_WII || HOST_OS == OS_WIIU
 // config.h poisons BIG_ENDIAN/LITTLE_ENDIAN; libogc defines them.
 #ifdef BIG_ENDIAN
 #  undef BIG_ENDIAN
@@ -42,6 +43,11 @@ extern u32 AicaSampleCount;
 
 SampleType mixl;
 SampleType mixr;
+
+// [VOX] voice census (Sega Tetris, 2026-11-09): channel starts since the last
+// [VOX] line. Bumped in KEY_ON only when a released channel actually starts, so
+// it is one add per note, never per sample. See vox_census() above AICA_Sample.
+static u32 s_vox_keyon = 0;
 
 // MUTE_PCM16_FIX(): preset-gated (default OFF) workaround for ChuChu Rocket's
 // echoey/slow-motion 16-bit SFX. When ON, any AICA channel whose sample format
@@ -627,6 +633,7 @@ struct ChannelEx
 
         if (AEG.state == EG_Release)
         {
+            s_vox_keyon++; // [VOX] census
             enable();
             SetAegState(EG_Attack);
             AEG.SetValue(0x3FF);
@@ -1089,7 +1096,27 @@ void FASTCALL FegStep(ChannelEx* ch)
 // ---------------------------------------------------------------------------
 extern int g_aica_fast_preset;   // wii/main.cpp; read directly, 44,100x/s
 
-static INLINE void ChannelStepFast(ChannelEx* ch, bool dsp_on, SampleType& ml, SampleType& mr)
+// ---------------------------------------------------------------------------
+// AICA_REL_CULL (wii/main.cpp g_aica_rel_cull_preset): a per-game SPEED TRADE,
+// not a fix, default off. A voice that has been keyed off (AEG in Release) and
+// whose LOUDEST live send (L, R, and the DSP send when the DSP runs) is already
+// at least cull_thr attenuation steps down is ended at once, exactly the way
+// AegStep<3> ends it when the envelope reaches 0x3FF: disable(), AEG = 0x3FF.
+// One step of tl_lut is 6.02/16 = 0.376 dB, so 192/160/128 = -72/-60/-48 dB.
+// Why it pays (Sega Tetris, [VOX] census on real Wii, 2026-11-09): 25-58 voices
+// in a full well, ~2/3 of them in Release with RR=12 (2.8 s to reach 0x3FF),
+// all looping ADPCM, each costing ~125 Wii cycles per sample while it fades,
+// and the game steals them back at -40..-67 dB anyway, so they never finish
+// and never reach the exactly-silent level (241 steps) an exact skip needs.
+// The census at the heaviest moments put ~1/5 of the voices below -60 dB and
+// ~1/3 to 1/2 below -48 dB. The output changes: those tails stop instead of
+// fading out under the music. Only the aica_fast mixer applies it.
+// ---------------------------------------------------------------------------
+extern int g_aica_rel_cull_preset;   // wii/main.cpp; read once per sample
+static const u32 kRelCullThr[4] = { 0, 192, 160, 128 };   // off, -72, -60, -48 dB
+
+static INLINE void ChannelStepFast(ChannelEx* ch, bool dsp_on, u32 cull_thr,
+                                   SampleType& ml, SampleType& mr)
 {
     SampleType sample = ch->InterpolateSample();
     if (ch->FEG.active)
@@ -1097,6 +1124,21 @@ static INLINE void ChannelStepFast(ChannelEx* ch, bool dsp_on, SampleType& ml, S
 
     u32 ofsatt = ch->lfo.alfo + (ch->AEG.GetValue() >> 2);
     ofsatt = min(ofsatt, 255u);
+
+    // AICA_REL_CULL, see above. Disabling itself is allowed here: a channel's
+    // step may only ever disable ITSELF, which GenerateAllFast's mask walk
+    // already relies on (AegStep<3> does the same at 0x3FF).
+    if (cull_thr && ch->AEG.state == EG_Release)
+    {
+        u32 att = min(ch->VolMix.DLAtt, ch->VolMix.DRAtt);
+        if (dsp_on)
+            att = min(att, ch->VolMix.DSPAtt);
+        if (ofsatt + att >= cull_thr)
+        {
+            ch->disable();
+            return;
+        }
+    }
 
     u32 const max_att = ((16 << 4) - 1) - ofsatt;
     s32* logtable = ofsatt + tl_lut;
@@ -1144,16 +1186,16 @@ static INLINE void ChannelStepFast(ChannelEx* ch, bool dsp_on, SampleType& ml, S
     ch->lfo.Step(ch);
 }
 
-static void GenerateAllFast(bool dsp_on)
+static void GenerateAllFast(bool dsp_on, u32 cull_thr)
 {
     SampleType ml = mixl;
     SampleType mr = mixr;
     u32 voices = 0;
 
     for (u32 m = ChannelEx::active_lo; m; m &= m - 1, voices++)
-        ChannelStepFast(&ChannelEx::Chans[__builtin_ctz(m)], dsp_on, ml, mr);
+        ChannelStepFast(&ChannelEx::Chans[__builtin_ctz(m)], dsp_on, cull_thr, ml, mr);
     for (u32 m = ChannelEx::active_hi; m; m &= m - 1, voices++)
-        ChannelStepFast(&ChannelEx::Chans[32 + __builtin_ctz(m)], dsp_on, ml, mr);
+        ChannelStepFast(&ChannelEx::Chans[32 + __builtin_ctz(m)], dsp_on, cull_thr, ml, mr);
 
     mixl = ml;
     mixr = mr;
@@ -1372,6 +1414,255 @@ static bool aica_cdda_take(s16 *out)
 }
 #endif
 
+#ifndef __WIIU__
+// CDDA_CLOCK = REAL TIME (wii/main.cpp `cdda_clock`): the CD audio leaves the
+// AICA mix (EXTS0 stays silent) and plays on its own ASND voice, fed 75
+// sectors per REAL second as the real drive streams them, so it keeps its
+// tempo and pitch when the emulation runs below 100%. The drive split (read
+// head ahead, game-visible drive at what was played) is in dc/gdrom/gdromv3.cpp;
+// the voice is in wii/wii_audio.cpp. Read once per CD sector (75/s).
+extern "C" int get_cdda_clock_preset();
+#define CDDA_CLOCK_RT() (get_cdda_clock_preset() != 0)
+bool gdrom_cdda_rt_sync(u32 played);
+bool gdrom_cdda_rt_read(s16* sector);
+void gdrom_cdda_rt_reset();
+#define CD_BLOCK_SAMPLES 1176   // wii/wii_audio.h: one CD voice block = 2 sectors
+extern "C" {
+    int  wii_cd_start();
+    void wii_cd_stop();
+    u32  wii_cd_take_played();
+    void wii_cd_flush();
+    u32  wii_cd_free();
+    s16 *wii_cd_slot();
+    void wii_cd_publish();
+}
+
+#endif
+
+// ---------------------------------------------------------------------------
+// [VOX] voice census (Sega Tetris, 2026-11-09). The stats line's vox:N%(V)
+// says how many channels are stepped per sample (35-63 in a full well, ~180
+// cycles each); this says WHAT they are, to decide whether any per-voice work
+// can be skipped without changing a single output sample:
+//   * mute= channels whose L and R sends are both attenuated to exactly 0.
+//     tl_lut[i] is 0 for i >= 241, and the mixer indexes it with
+//     ofsatt + min(att, 255 - ofsatt), so ofsatt + DLAtt >= 241 (same for R)
+//     means oLeft == oRight == 0 for every sample, whatever the waveform.
+//     muteall= the same with the DSP send too (or the DSP off).
+//   * A/D1/D2/R = envelope state; a Release tail that is already mute is the
+//     cheapest candidate (it only has to reach 0x3FF and disable itself).
+//   * fmt = PCMS 16-bit / 8-bit / ADPCM / ADPCM-long, noise = SSCTL, loop = LPCTL.
+//   * keyon/s = new notes started per emulated second (SFX churn).
+// One snapshot of all 64 channels every VOX_SNAP_EVERY samples (0.25 emulated
+// s), averaged into one [VOX] line per VOX_SNAPS snapshots, plus a full
+// per-channel [VOXC] listing every VOX_LIST_EVERY lines. Cost: one increment
+// and compare per sample. Flip the if(1) to if(0) to silence it.
+// OFF (if(0)) since 2026-11-09, one real-Wii capture answered it: an EXACT
+// mute skip buys nothing. Sega Tetris, full well: 25-58 voices, mute=0.0 in
+// every line but one (6.4 of 58.6). All looping ADPCM (a little PCM16), and
+// about two thirds sit in Release with RR=12/14 (2.8 s / 1.4 s to 0x3FF), but
+// the game steals them back at AEG ~0x1E0 (-40..-67 dB): never silent, never
+// finished. Per voice ~125 Wii cycles per sample (vox% x 729 MHz / voice-samples).
+// Safe to re-enable.
+// ---------------------------------------------------------------------------
+#define VOX_SNAP_EVERY 11025u
+#define VOX_SNAPS      8u
+#define VOX_LIST_EVERY 5u
+
+static INLINE void vox_census(bool dsp_on)
+{
+    if (0)
+    {
+        static u32 s_cnt = 0, s_snaps = 0, s_lines = 0;
+        static bool s_armed = false;
+        static u32 s_v = 0, s_st[4] = { 0, 0, 0, 0 }, s_fmt[4] = { 0, 0, 0, 0 };
+        static u32 s_noise = 0, s_loop = 0, s_mute = 0, s_muteall = 0, s_relmute = 0;
+
+        if (!s_armed)
+        {
+            s_armed = true;
+            printf("[VOX] voice census ARMED (snapshot every %u samples, line every %u snapshots)\n",
+                   VOX_SNAP_EVERY, VOX_SNAPS);
+            fflush(stdout);
+        }
+        if (++s_cnt < VOX_SNAP_EVERY)
+            return;
+        s_cnt = 0;
+
+        const bool list = (s_snaps == VOX_SNAPS - 1) && ((s_lines % VOX_LIST_EVERY) == 0);
+        for (int i = 0; i < 64; i++)
+        {
+            ChannelEx *ch = &ChannelEx::Chans[i];
+            if (!ch->enabled)
+                continue;
+            u32 ofsatt = ch->lfo.alfo + (ch->AEG.GetValue() >> 2);
+            if (ofsatt > 255u) ofsatt = 255u;
+            const u32 aL = ofsatt + ch->VolMix.DLAtt;
+            const u32 aR = ofsatt + ch->VolMix.DRAtt;
+            const u32 aD = ofsatt + ch->VolMix.DSPAtt;
+            const bool mute    = (aL >= 241u) && (aR >= 241u);
+            const bool muteall = mute && (!dsp_on || aD >= 241u);
+            const u32 st = (u32)ch->AEG.state & 3;
+
+            s_v++;
+            s_st[st]++;
+            s_fmt[ch->ccd->PCMS & 3]++;
+            s_noise += ch->ccd->SSCTL ? 1u : 0u;
+            s_loop  += ch->ccd->LPCTL ? 1u : 0u;
+            s_mute    += mute    ? 1u : 0u;
+            s_muteall += muteall ? 1u : 0u;
+            s_relmute += (mute && st == EG_Release) ? 1u : 0u;
+
+            if (list)
+                printf("[VOXC] ch=%2d fmt=%u noise=%u loop=%u TL=%3u DISDL=%2u DIPAN=%2u IMXL=%2u ISEL=%2u "
+                       "aeg=%u val=%03X alfo=%u attL=%u attR=%u attDSP=%u AR=%u D1R=%u D2R=%u RR=%u DL=%u%s\n",
+                       i, (u32)ch->ccd->PCMS, (u32)ch->ccd->SSCTL, (u32)ch->ccd->LPCTL,
+                       (u32)ch->ccd->TL, (u32)ch->ccd->DISDL, (u32)ch->ccd->DIPAN,
+                       (u32)ch->ccd->IMXL, (u32)ch->ccd->ISEL, st, (u32)ch->AEG.GetValue(),
+                       (u32)ch->lfo.alfo, aL > 9999u ? 9999u : aL, aR > 9999u ? 9999u : aR,
+                       aD > 9999u ? 9999u : aD, (u32)ch->ccd->AR, (u32)ch->ccd->D1R,
+                       (u32)ch->ccd->D2R, (u32)ch->ccd->RR, (u32)ch->ccd->DL,
+                       muteall ? " MUTE-ALL" : mute ? " MUTE-DRY" : "");
+        }
+
+        if (++s_snaps < VOX_SNAPS)
+            return;
+
+        const float n = (float)VOX_SNAPS;
+        printf("[VOX] voices=%.1f | A=%.1f D1=%.1f D2=%.1f R=%.1f | pcm16=%.1f pcm8=%.1f adpcm=%.1f adpcm_long=%.1f "
+               "noise=%.1f loop=%.1f | mute=%.1f muteall=%.1f (mute in Release=%.1f) | keyon/s=%.1f dsp=%d\n",
+               s_v / n, s_st[0] / n, s_st[1] / n, s_st[2] / n, s_st[3] / n,
+               s_fmt[0] / n, s_fmt[1] / n, s_fmt[2] / n, s_fmt[3] / n,
+               s_noise / n, s_loop / n, s_mute / n, s_muteall / n, s_relmute / n,
+               (float)s_vox_keyon * 44100.0f / (float)(VOX_SNAP_EVERY * VOX_SNAPS), (int)dsp_on);
+        fflush(stdout);
+
+        s_snaps = 0;
+        s_lines++;
+        s_v = s_noise = s_loop = s_mute = s_muteall = s_relmute = 0;
+        for (int k = 0; k < 4; k++) { s_st[k] = 0; s_fmt[k] = 0; }
+        s_vox_keyon = 0;
+    }
+}
+
+#ifdef __WIIU__
+// cdda_clock is not ported to the Wii U mixer yet (its CD voice is in wii/wii_audio.cpp)
+static bool cdda_rt_update() { return false; }
+#else
+// ---------------------------------------------------------------------------
+// CDDA_CLOCK = REAL TIME: keep the CD voice's queue topped up. Called from
+// AICA_Sample() at every CD-sector boundary (every 588 emulated samples, ~13 ms
+// at 100%). That is only how often the queue is checked: what plays, and how
+// fast, is set by the voice, which drains it at 44.1 kHz of real time.
+// ---------------------------------------------------------------------------
+#define CD_PUMP_MAX_BLOCKS 3   // per call (6 sector reads): a new track fills over 2 calls
+
+static bool s_cdda_rt_on = false;
+static s16  s_cdda_rt_raw[CD_BLOCK_SAMPLES * 2];   // two raw sectors, L/R interleaved
+
+#ifdef WII
+static inline s32 cdda_le16(s16 v)   // disc bytes are little-endian
+{
+    const u16 u = (u16)v;
+    return (s16)(u16)((u >> 8) | (u << 8));
+}
+#else
+static inline s32 cdda_le16(s16 v) { return v; }
+#endif
+
+// One voice block (two sectors) from the read head, with the CD volume applied
+// exactly as AICA_Sample() applies it to EXTS0: send level and pan per side,
+// mono, master volume, 18-bit DAC, clip. The voice is mixed with the AICA voice
+// by ASND, so the CD part is clipped on its own -- the only difference from the
+// single mix, and only on samples that would clip anyway.
+static void cdda_rt_fill(s16* dst)
+{
+    const bool a0 = gdrom_cdda_rt_read(s_cdda_rt_raw);
+    const bool a1 = gdrom_cdda_rt_read(s_cdda_rt_raw + CDDA_SIZE);
+    if ((!a0 && !a1) || aica_settings.CDDAMute != 0)
+    {
+        memset(dst, 0, CD_BLOCK_SAMPLES * 2 * sizeof(s16));
+        return;
+    }
+
+    const u32  sdl_l = dsp_out_vol[16].EFSDL, pan_l = dsp_out_vol[16].EFPAN;
+    const u32  sdl_r = dsp_out_vol[17].EFSDL, pan_r = dsp_out_vol[17].EFPAN;
+    const s32  val   = (s32)(volume_lut[CommonData->MVOL] * aica_settings.Volume / 100.0f);
+    const bool mono  = CommonData->Mono != 0;
+    const bool dac18 = CommonData->DAC18B != 0;
+
+    for (int i = 0; i < CD_BLOCK_SAMPLES; i++)
+    {
+        const s32 in_l = cdda_le16(s_cdda_rt_raw[i * 2 + 0]);
+        const s32 in_r = cdda_le16(s_cdda_rt_raw[i * 2 + 1]);
+        s32 l = 0, r = 0;
+        VOLPAN(in_l, sdl_l, pan_l, l, r);
+        VOLPAN(in_r, sdl_r, pan_r, l, r);
+        if (mono)
+        {
+            l += r;
+            r = l;
+        }
+        l = (s32)FPMul((s64)l, val, 15);
+        r = (s32)FPMul((s64)r, val, 15);
+        if (dac18)
+        {
+            l = FPs(l, 2);
+            r = FPs(r, 2);
+        }
+        clip16(l);
+        clip16(r);
+        dst[i * 2 + 0] = (s16)l;
+        dst[i * 2 + 1] = (s16)r;
+    }
+}
+
+static void cdda_rt_pump()
+{
+    const int st = wii_cd_start();
+    if (st == 0)
+        return;                 // audio sink not up yet
+    if (st == 2)
+        gdrom_cdda_rt_reset();  // fresh voice, empty queue: restart the read head
+
+    // The drive the game sees moves on by what was played (2 sectors a
+    // block). If the game changed it since the last call (play, pause, seek,
+    // data read), the queue no longer follows it: drop it and refill.
+    if (gdrom_cdda_rt_sync(wii_cd_take_played() * 2))
+        wii_cd_flush();
+
+    u32 n = wii_cd_free();
+    if (n > CD_PUMP_MAX_BLOCKS)
+        n = CD_PUMP_MAX_BLOCKS;
+    while (n != 0)
+    {
+        cdda_rt_fill(wii_cd_slot());
+        wii_cd_publish();
+        n--;
+    }
+}
+
+// True while CDDA_CLOCK = REAL TIME owns the CD audio (EXTS0 is then silent).
+static bool cdda_rt_update()
+{
+    if (CDDA_FIX() && CDDA_CLOCK_RT())
+    {
+        s_cdda_rt_on = true;
+        cdda_rt_pump();
+        return true;
+    }
+    if (s_cdda_rt_on)
+    {
+        // Back to EMULATED: the AICA path takes the drive over where it was
+        // heard (the game-visible drive only ever moved by what was played).
+        s_cdda_rt_on = false;
+        wii_cd_stop();
+        gdrom_cdda_rt_reset();
+    }
+    return false;
+}
+#endif
+
 void AICA_Sample()
 {
     const bool fast   = g_aica_fast_preset != 0;
@@ -1387,22 +1678,24 @@ void AICA_Sample()
 
     const u64 t_vox = SGC_PERF_TICKS();
     if (fast)
-        GenerateAllFast(dsp_on);
+        GenerateAllFast(dsp_on, kRelCullThr[g_aica_rel_cull_preset & 3]);
     else
         ChannelEx::GenerateAll();
     AicaVoxTicks += SGC_PERF_TICKS() - t_vox;
     AicaSampleCount++;
+    vox_census(dsp_on); // [VOX] voice census, outside the vox bracket
 
     // CDDA input — refill the sector buffer every 588 stereo frames.
     if (cdda_index >= CDDA_SIZE)
     {
         cdda_index = 0;
+        const bool cdda_rt = cdda_rt_update();   // CDDA_CLOCK: CD audio on its own voice (never on the Wii U)
 #ifdef __WIIU__
         if (aica_cdda_take(cdda_sector))
             ;   // exp_aica_thread: the emulator thread read and swapped it (aica_cdda_prefetch)
         else
 #endif
-        if (CDDA_FIX())
+        if (CDDA_FIX() && !cdda_rt)
         {
             // gdrom_get_cdda gives the raw Red Book sector (s16 L/R
             // interleaved, little-endian) or silence when no track plays.

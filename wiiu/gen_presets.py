@@ -23,6 +23,17 @@ vars_ = {}
 for t, name, init in var_re.findall(src):
     init = re.sub(r'\b[A-Z_][A-Z0-9_]*\b', lambda m: str(consts.get(m.group(0), m.group(0))), init.strip())
     vars_.setdefault(name, (t, init))
+# Wii U defaults that differ from wii/main.cpp's. A merge takes upstream's default silently when only upstream changed
+# the line, so every difference is decided here, with the reason.
+WIIU_DEFAULTS = {
+    'g_idle_kamui_preset': '1',   # upstream turned it off (a0.804); console-tested on since U2 (DOA2, CvS2, PS2, Rez...)
+    'g_rtc_host_preset': '1',     # upstream turned it off; U2's clock keeps the DST hour
+    'g_idle_hook_preset': '0',    # new upstream speed rule (decoder.cpp), not yet tested beside idle_x3 on a console
+    'g_cdda_clock_preset': '0',   # its CD voice is in wii/wii_audio.cpp: not ported to the Wii U mixer
+}
+for name, init in WIIU_DEFAULTS.items():
+    assert name in vars_, name
+    vars_[name] = (vars_[name][0], init)
 getters = {}
 for t, name, expr in get_re.findall(src):
     getters.setdefault(name, (t, expr.strip()))

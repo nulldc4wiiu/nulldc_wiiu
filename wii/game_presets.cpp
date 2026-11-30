@@ -163,6 +163,14 @@
                                 AICA write that raises the SH4 interrupt gives
                                 the ARM7 at least 50 more cycles. Default on.
                                 off = legacy.
+        aica_dma_read=on    <- on/off, the AICA G2 DMA in the sound RAM ->
+                                system RAM direction (SB_ADDIR=1), as Flycast:
+                                source and destination swapped, same transfer
+                                and end interrupt. Default on. off = legacy,
+                                which refused it ("AICA DMA: SB_ADDIR==1 ...
+                                not supported") and left the buffer stale.
+                                World Series Baseball 2K2 does this copy, but
+                                its black menu was mmio64_fix, not this.
         aica_ca_clamp=on    <- on/off, GAME WORKAROUND (default off): the CA
                                 (play position) read never reports within 3
                                 samples of the loop end (Flycast 788cbfb64, for
@@ -726,6 +734,14 @@
                                its exact code; emulated time per slice is
                                unchanged. Default on. Read when code is
                                COMPILED, so set it before launching.
+        idle_hook=on        <- on/off, the Sega-library "while (busy) call an
+                               (empty) hook" wait loop (Sega Tetris, ChuChu
+                               Rocket) ends its timeslice after one turn
+                               instead of spinning ~6 turns of pure waiting
+                               per slice. Matched by its code shape; emulated
+                               time per slice is unchanged. Default on. Read
+                               when code is COMPILED, so set it before
+                               launching.
         idle_shinobi=on     <- on/off, the Shinobi library's idle task walk
                                (Garou, Border Down, Sonic Shuffle, ...) leaves
                                a debt of 15 timeslices that the next interrupt
@@ -743,6 +759,17 @@
                                hurts others (Quake III, Tomb Raider, Looney
                                Tunes, Ecco). Default off. Read when code is
                                COMPILED, so set it before launching.
+        mmio64_fix=on       <- on/off, word order of a 64-bit pair access
+                               (fmov.d / SZ=1 fmov) on a HANDLER region: OC-RAM
+                               (0x7C000000), the 32-bit VRAM window, AICA RAM,
+                               the area 0/7/P4 registers. on: FRn at addr, as
+                               RAM/VRAM/SQ already do (dc/mem/_vmem.cpp).
+                               off = legacy little-endian split, which swapped
+                               the two words on the Wii whenever a pair met
+                               single-word accesses. Fixed World Series
+                               Baseball 2K2's black menu (Dolphin-confirmed
+                               2026-11-11).
+                               Default on.
         flash_chip=on       <- on/off, the BIOS flash obeys its chip's command
                                sequences (Flycast): a program only clears bits,
                                an erase sets 0xFF, the factory partition is
@@ -760,6 +787,12 @@
                                sent to GX: Soul Calibur's spikes and garbage
                                triangles. The finite runs around it are drawn
                                as their own strips. Default on.
+        far_clamp=on        <- on/off, the depth floor for far vertices. off
+                               (legacy): 1/W is floored at 0.0001, so everything
+                               past W = 10000 lands on one depth and the far
+                               scenery is ordered by submission alone (Maximum
+                               Speed). on: floor 0.00001, W up to 100000.
+                               Ignored under legacy_depth. Default on.
         tex_wrap_guard=on   <- on/off, stops the persistent texture arena from
                                 recycling bytes the GPU is still sampling this
                                 frame (texture corruption when the cache fills).
@@ -768,7 +801,48 @@
                                 (clamp/flip) of the polygon drawing it, not of
                                 the first polygon that decoded it. Fixes tiled
                                 surfaces streaking to infinity (JSR floor).
-        strip_dedup=1       <- 0/1/2 (NUMBER, not on/off). Skip the texture
+        tlut_fix=on         <- on/off, CI4/CI8 palettes come from a per-render
+                                copy of palette RAM instead of a 16-slot ring
+                                the GPU can be handed back overwritten. Fixes
+                                characters flickering through wrong colors at
+                                full speed (SF3 3rd Strike). Default on.
+        pal_stride_fix=on   <- on/off, palette textures (4bpp/8bpp) are never
+                                taken for stride surfaces. Off = palette banks
+                                48-63 are re-decoded on every draw (Super
+                                Puzzle Fighter II X: 7 FPS). Default on.
+        decal_fix=on        <- on/off, TSP Decal shading (ShadInstr 0) draws the
+                                texture as-is and ignores the vertex colour,
+                                like the PVR. Off = texture x vertex colour
+                                (legacy). Fixes Soldier of Fortune's black
+                                level. Default on.
+        ta_arena_fix=on     <- on/off, hard stops on the TA vertex/strip/param
+                                arenas, and a strip still open when the render
+                                starts is carried into the next frame instead
+                                of ending with a garbage count. Fixes mad
+                                vertices then a GX FIFO error (18 Wheeler,
+                                Castlevania HALL, Test Drive 6 2P...; issue
+                                #16). Off = legacy, no bounds. Default on.
+        ta_ctx_fix=on       <- on/off, a render that starts after the game began
+                                building the NEXT frame's list (TA_LIST_INIT,
+                                another TA_ISP_BASE than PARAM_BASE) draws only
+                                the finished list, like the PVR's double
+                                buffer. Fixes geometry flickering away and back
+                                (Magforce Racing, issue #16). Off = legacy,
+                                render everything accumulated. Default on.
+        vbl_fb_fix=on       <- on/off, a vblank that follows a presented 3D
+                                frame never blits the VRAM framebuffer over it
+                                (Flycast's render_called rule). Fixes the 3D
+                                frame alternating with a stale VRAM image every
+                                vblank (Toy Racer with split_screen=both). Off =
+                                legacy, the magic word alone decides. Default on.
+        vbl_flip_fix=on     <- on/off, a finished 3D frame is flipped to the
+                                screen at the vblank, not when it is done, so of
+                                two renders in one vblank only the last is
+                                shown (the PVR only scans out the framebuffer).
+                                Fixes Toy Racer's black screen: its near-empty
+                                first pass was the frame on screen. Off =
+                                legacy, every render is flipped. Default on.
+        strip_dedup=1     <- 0/1/2 (NUMBER, not on/off). Skip the texture
                                 bind a strip repeats from the strip before it.
                                 A game drawing many copies of one model submits
                                 one polygon header per copy, all carrying the
@@ -929,11 +1003,10 @@
                                 distance haze back instead of hard geometry that
                                 pops in. Costs 4 bytes/vertex plus a TEV stage on
                                 fogged polygons only.
-        fog_index=on        <- on/off, the fog table is indexed with
-                                FOG_DENSITY / W (the PVR's 1/W depth, as Flycast)
-                                instead of W * FOG_DENSITY, which ran the wrong
-                                way with distance. Only matters with fog=on.
-                                Default on.
+        fog_index=off       <- on/off, on indexes the fog table with
+                                FOG_DENSITY / W (the PVR's 1/W depth, as Flycast's
+                                GLES path) instead of W * FOG_DENSITY (off).
+                                Only matters with fog=on. Default off.
         fixed_depth=1       <- 0/1/2, fixed depth projection (see gxRend.cpp
                                 FIXED_DEPTH_*()). 0 (default, legacy) tracks the
                                 scene's min/max depth on every TA vertex to fit
@@ -1043,6 +1116,27 @@
                                 normally", end FAD 0 = end of disc, a disc
                                 change stops it. Default on. off = legacy single
                                 "playing" flag.
+        cdda_clock=realtime <- realtime/emulated (also on/off), which clock CD
+                                audio music follows. realtime (default): it
+                                gets its own ASND voice fed 75 sectors per REAL
+                                second, as the real drive streams it, so it
+                                keeps its tempo and pitch when the game runs
+                                below 100% (wii/wii_audio.cpp CD voice, sgc_if.cpp
+                                cdda_rt_pump). The drive position, "ended" and
+                                repeat count the game reads move by what was
+                                actually played. emulated (legacy): one sector
+                                per 588 emulated AICA samples, so the music
+                                slows down/crackles with the game. Needs cdda on.
+        sound_clock=realtime <- realtime/emulated (also on/off), PER GAME,
+                                default emulated. Which clock the ARM7 sound CPU
+                                and the AICA follow (plugs/vbaARM/arm_aica.cpp).
+                                realtime: SEQUENCED music (played by the sound
+                                CPU from AICA RAM) keeps its tempo when the game
+                                runs below 100%; audio pacing is off, so pair it
+                                with speed_limiter=on. Breaks music the main CPU
+                                STREAMS to the sound chip (ADX/ADPCM rings):
+                                stale pieces replay. From the Initial D 3 Wii
+                                port's SOUND CLOCK.
         mute_pcm16=on       <- on/off, silence 16-bit PCM channels (see sgc_if.cpp
                                 MUTE_PCM16_FIX()). off (default, legacy) plays all
                                 sample formats. on drops any AICA channel whose
@@ -1056,6 +1150,15 @@
                                 filter-envelope call is gone, no DSP send while
                                 the DSP is off, master volume is cached, silent
                                 CD-audio sectors are skipped. off (default, legacy).
+        aica_rel_cull=60    <- off/72/60/48 (on = 60), PER GAME speed trade,
+                                default off. A sound that has been released and
+                                is fading out is cut as soon as its loudest
+                                send is below -72/-60/-48 dB, instead of being
+                                mixed until it reaches the bottom. Changes the
+                                sound slightly (quiet tails stop early). Sega
+                                Tetris: 25-58 voices in a full well, ~2/3 of
+                                them long fade-outs the game never lets finish.
+                                Needs aica_fast on.
         adpcm_loop=on       <- on/off, a looped ADPCM sound keeps the decoder
                                 state it had at the loop start and restores it
                                 on each lap (Flycast), instead of resetting the
@@ -1178,10 +1281,14 @@
                                 between passes and presents ONE assembled frame.
                                 both: a game doing per-poly tile clips inside
                                 multi-pass renders.
-        layout=off          <- off/chuchu/ddr_select/user_cfg, the generic
-                                spelling of the special controller layout
-                                slot the two keys below also write (see
-                                main.cpp SPECIAL_LAYOUT_*). [default] sets
+        layout=off          <- off/chuchu/ddr_select/user_cfg/wiimote_analog,
+                                the generic spelling of the special
+                                controller layout slot the two keys below
+                                also write (see main.cpp SPECIAL_LAYOUT_*).
+                                wiimote_analog: a Wiimote with no expansion
+                                (held sideways) drives the analog stick with
+                                its D-Pad instead of the DC D-Pad; off keeps
+                                the D-Pad digital. [default] sets
                                 layout=off so the slot is reset on every game
                                 selection -- every other preset field is reset
                                 the same way. Without it a layout set by one
@@ -1362,11 +1469,14 @@ extern int g_hud_pass_preset;
 extern int g_async_render_preset;
 extern int g_tmem_cache_preset;
 extern int g_cdda_preset;
+extern int g_cdda_clock_preset;
+extern int g_sound_clock_preset;
 extern int g_cdda_pause_fix_preset;
 extern int g_cdda_state_fix_preset;
 extern int g_cdi_hdr_fix_preset;
 extern int g_mute_pcm16_preset;
 extern int g_aica_fast_preset;
+extern int g_aica_rel_cull_preset;
 extern int g_adpcm_loop_preset;
 extern int g_bg_poly_preset;
 extern int g_layer_sort_preset;
@@ -1388,6 +1498,7 @@ extern int g_arm7_batch_preset;
 extern int g_arm7_str_align_preset;
 extern int g_arm7_reset_fix_preset;
 extern int g_aica_race_preset;
+extern int g_aica_dma_read_preset;
 extern int g_aica_ca_clamp_preset;
 extern int g_aica_lpf_preset;
 extern "C" int g_aica_sa_fix_preset;
@@ -1419,6 +1530,7 @@ extern int g_disc_bulk_preset;
 extern int g_cable_preset;
 extern int g_flash_broadcast_preset;
 extern int g_disc_census_preset;
+extern int g_scene_log_preset;
 extern int g_gdrom_delay;
 extern "C" int g_blockcopy_preset;
 extern int g_jit_fsqrt_preset;
@@ -1433,14 +1545,24 @@ extern int g_ta_guard_preset;
 extern int g_gdrom_spinup_preset;
 extern int g_rtc_host_preset;
 extern int g_idle_kamui_preset;
+extern int g_idle_hook_preset;
 extern int g_idle_shinobi_preset;
 extern int g_idle_x3_preset;
+extern int g_mmio64_fix_preset;
 extern int g_flash_chip_preset;
 extern int g_flash_save_preset;
 extern int g_inf_vtx_preset;
+extern int g_far_clamp_preset;
 extern int g_sched_preset;
 extern int g_tex_wrap_guard_preset;
 extern int g_tex_clamp_fix_preset;
+extern int g_tlut_fix_preset;
+extern int g_pal_stride_fix_preset;
+extern int g_decal_fix_preset;
+extern int g_ta_arena_fix_preset;
+extern int g_ta_ctx_fix_preset;
+extern int g_vbl_fb_fix_preset;
+extern int g_vbl_flip_fix_preset;
 extern int g_strip_dedup_preset;
 extern int g_player_count;
 extern int g_controller_type;
@@ -1531,11 +1653,14 @@ struct GamePreset
     int tmem_cache;
     int show_fps;
     int cdda;
+    int cdda_clock;
+    int sound_clock;
     int cdda_pause_fix;
     int cdda_state_fix;
     int cdi_hdr_fix;
     int mute_pcm16;
     int aica_fast;
+    int aica_rel_cull;
     int adpcm_loop;
     int bg_poly;
     int layer_sort;
@@ -1557,6 +1682,7 @@ struct GamePreset
     int arm7_str_align;
     int arm7_reset_fix;
     int aica_race;
+    int aica_dma_read;
     int aica_ca_clamp;
     int aica_lpf;
     int aica_sa_fix;
@@ -1588,6 +1714,7 @@ struct GamePreset
     int cable;
     int flash_broadcast;
     int disc_census;
+    int scene_log;
     int gdrom_delay;
     int blockcopy;
     int jit_fsqrt;
@@ -1602,14 +1729,24 @@ struct GamePreset
     int gdrom_spinup;
     int rtc_host;
     int idle_kamui;
+    int idle_hook;
     int idle_shinobi;
     int idle_x3;
+    int mmio64_fix;
     int flash_chip;
     int flash_save;
     int inf_vtx;
+    int far_clamp;
     int sched;
     int tex_wrap_guard;
     int tex_clamp_fix;
+    int tlut_fix;
+    int pal_stride_fix;
+    int decal_fix;
+    int ta_arena_fix;
+    int ta_ctx_fix;
+    int vbl_fb_fix;
+    int vbl_flip_fix;
     int strip_dedup;
     int debug_fb2d;
     int debug_message;
@@ -1743,6 +1880,33 @@ static int parse_mmucr_fix(const char* v)
     return parse_bool(v);   // on/off/1/0/true/false/yes/no
 }
 
+// aica_rel_cull: 0 off, 1 -72 dB, 2 -60 dB, 3 -48 dB. Values are the dB level
+// (72/60/48, with or without a minus sign or "db") or the level number 1..3;
+// `on` means 60, the middle level. Spelled out so `=on` is not read as 0.
+static int parse_aica_rel_cull(const char* v)
+{
+    const char* p = (*v == '-') ? v + 1 : v;
+    if (key_eq(p, "72") || key_eq(p, "72db") || strcmp(v, "1") == 0) return 1;
+    if (key_eq(p, "60") || key_eq(p, "60db") || strcmp(v, "2") == 0 || key_eq(v, "on")) return 2;
+    if (key_eq(p, "48") || key_eq(p, "48db") || strcmp(v, "3") == 0) return 3;
+    if (key_eq(v, "off") || key_eq(v, "no") || key_eq(v, "false") || strcmp(v, "0") == 0) return 0;
+    printf("[game_presets] aica_rel_cull needs off/72/60/48, got '%s'\n", v);
+    return -1;
+}
+
+// cdda_clock / sound_clock: 0 emulated, 1 real time. The documented words are
+// realtime/emulated; on/off/1/0 are aliases (on = realtime). Spelled out, never
+// atoi(), so `=on` is not silently read as 0.
+static int parse_clock(const char* v, const char* key)
+{
+    if (key_eq(v, "realtime") || key_eq(v, "real_time") || key_eq(v, "real") ||
+        key_eq(v, "on") || key_eq(v, "yes") || key_eq(v, "true") || strcmp(v, "1") == 0) return 1;
+    if (key_eq(v, "emulated") || key_eq(v, "exact") ||
+        key_eq(v, "off") || key_eq(v, "no") || key_eq(v, "false") || strcmp(v, "0") == 0) return 0;
+    printf("[game_presets] %s needs realtime/emulated, got '%s'\n", key, v);
+    return -1;
+}
+
 // render_delay: 0 off, 1 on/hw (hardware-like stagger), 2 flycast (TA-size burst).
 static int parse_render_delay(const char* v)
 {
@@ -1784,6 +1948,7 @@ static int parse_layout(const char* v)
     if (key_eq(v, "chuchu")     || key_eq(v, "chuchu_rocket") || strcmp(v, "1") == 0) return 1;
     if (key_eq(v, "ddr_select") || key_eq(v, "ddr")           || strcmp(v, "2") == 0) return 2;
     if (key_eq(v, "user_cfg")   || key_eq(v, "user")          || strcmp(v, "3") == 0) return 3;
+    if (key_eq(v, "wiimote_analog") || key_eq(v, "analog")    || strcmp(v, "4") == 0) return 4;
     if (key_eq(v, "off") || key_eq(v, "no") || key_eq(v, "false") || strcmp(v, "0") == 0) return 0;
     return -1;
 }
@@ -1893,6 +2058,8 @@ static int parse_tex_cache(const char* v)
     if (key_eq(v, "very_fast+"))     return 6; // accepted spelling of the same preset
     if (key_eq(v, "fast"))      return 1;
     if (key_eq(v, "normal"))    return 2;
+    if (key_eq(v, "normal_plus")) return 7; // normal + VRAM page write stamps
+    if (key_eq(v, "normal+"))     return 7; // accepted spelling of the same preset
     if (key_eq(v, "quality"))   return 3;
     printf("[game_presets] Unknown tex_cache value: '%s'\n", v);
     return -1;
@@ -2098,11 +2265,14 @@ static void apply_kv(GamePreset* p, const char* key, const char* val)
     else if (key_eq(key, "tmem_cache"))     p->tmem_cache     = parse_bool(val);
     else if (key_eq(key, "show_fps"))       p->show_fps       = parse_bool(val);
     else if (key_eq(key, "cdda"))           p->cdda           = parse_bool(val);
+    else if (key_eq(key, "cdda_clock"))     p->cdda_clock     = parse_clock(val, "cdda_clock");
+    else if (key_eq(key, "sound_clock"))    p->sound_clock    = parse_clock(val, "sound_clock");
     else if (key_eq(key, "cdda_pause_fix")) p->cdda_pause_fix = parse_bool(val);
     else if (key_eq(key, "cdda_state_fix")) p->cdda_state_fix = parse_bool(val);
     else if (key_eq(key, "cdi_hdr_fix"))    p->cdi_hdr_fix    = parse_bool(val);
     else if (key_eq(key, "mute_pcm16"))     p->mute_pcm16     = parse_bool(val);
     else if (key_eq(key, "aica_fast"))      p->aica_fast      = parse_bool(val);
+    else if (key_eq(key, "aica_rel_cull"))  p->aica_rel_cull  = parse_aica_rel_cull(val);
     else if (key_eq(key, "adpcm_loop"))     p->adpcm_loop     = parse_bool(val);
     else if (key_eq(key, "bg_poly"))        p->bg_poly        = parse_bool(val);
     else if (key_eq(key, "layer_sort"))     p->layer_sort     = parse_bool(val);
@@ -2124,6 +2294,7 @@ static void apply_kv(GamePreset* p, const char* key, const char* val)
     else if (key_eq(key, "arm7_str_align")) p->arm7_str_align = parse_bool(val);
     else if (key_eq(key, "arm7_reset_fix")) p->arm7_reset_fix = parse_bool(val);
     else if (key_eq(key, "aica_race"))      p->aica_race      = parse_bool(val);
+    else if (key_eq(key, "aica_dma_read"))  p->aica_dma_read  = parse_bool(val);
     else if (key_eq(key, "aica_ca_clamp"))  p->aica_ca_clamp  = parse_bool(val);
     else if (key_eq(key, "aica_lpf"))  p->aica_lpf  = parse_bool(val);
     else if (key_eq(key, "aica_sa_fix"))  p->aica_sa_fix  = parse_bool(val);
@@ -2158,6 +2329,7 @@ static void apply_kv(GamePreset* p, const char* key, const char* val)
     else if (key_eq(key, "cable") || key_eq(key, "cable_type")) p->cable = parse_cable(val);
     else if (key_eq(key, "flash_broadcast")) p->flash_broadcast = parse_flash_broadcast(val);
     else if (key_eq(key, "disc_census"))    p->disc_census    = parse_bool(val);
+    else if (key_eq(key, "scene_log"))      p->scene_log      = parse_bool(val);
     // NUMERIC: KB/s the GD-ROM DMA may move. 0 = off, 1800 = a real drive.
     else if (key_eq(key, "gdrom_delay"))    p->gdrom_delay    = atoi(val);
     else if (key_eq(key, "blockcopy"))      p->blockcopy      = parse_bool(val);
@@ -2173,14 +2345,24 @@ static void apply_kv(GamePreset* p, const char* key, const char* val)
     else if (key_eq(key, "gdrom_spinup"))   p->gdrom_spinup   = parse_bool(val);
     else if (key_eq(key, "rtc_host"))       p->rtc_host       = parse_bool(val);
     else if (key_eq(key, "idle_kamui"))     p->idle_kamui     = parse_bool(val);
+    else if (key_eq(key, "idle_hook"))      p->idle_hook      = parse_bool(val);
     else if (key_eq(key, "idle_shinobi"))   p->idle_shinobi   = parse_bool(val);
     else if (key_eq(key, "idle_x3"))        p->idle_x3        = parse_bool(val);
+    else if (key_eq(key, "mmio64_fix"))     p->mmio64_fix     = parse_bool(val);
     else if (key_eq(key, "flash_chip"))     p->flash_chip     = parse_bool(val);
     else if (key_eq(key, "flash_save"))     p->flash_save     = parse_bool(val);
     else if (key_eq(key, "inf_vtx"))        p->inf_vtx        = parse_bool(val);
+    else if (key_eq(key, "far_clamp"))      p->far_clamp      = parse_bool(val);
     else if (key_eq(key, "sched"))          p->sched          = parse_bool(val);
     else if (key_eq(key, "tex_wrap_guard")) p->tex_wrap_guard = parse_bool(val);
     else if (key_eq(key, "tex_clamp_fix"))  p->tex_clamp_fix  = parse_bool(val);
+    else if (key_eq(key, "tlut_fix"))       p->tlut_fix       = parse_bool(val);
+    else if (key_eq(key, "pal_stride_fix")) p->pal_stride_fix = parse_bool(val);
+    else if (key_eq(key, "decal_fix"))      p->decal_fix      = parse_bool(val);
+    else if (key_eq(key, "ta_arena_fix"))   p->ta_arena_fix   = parse_bool(val);
+    else if (key_eq(key, "ta_ctx_fix"))     p->ta_ctx_fix     = parse_bool(val);
+    else if (key_eq(key, "vbl_fb_fix"))     p->vbl_fb_fix     = parse_bool(val);
+    else if (key_eq(key, "vbl_flip_fix"))   p->vbl_flip_fix   = parse_bool(val);
     else if (key_eq(key, "strip_dedup"))    p->strip_dedup    = atoi(val);
     else if (key_eq(key, "debug_log_framebuffer2d")) p->debug_fb2d = parse_bool(val);
     else if (key_eq(key, "debug_message"))  p->debug_message  = parse_bool(val);
@@ -2247,11 +2429,14 @@ static void preset_clear(GamePreset* cur)
     cur->tmem_cache = -1;
     cur->show_fps = -1;
     cur->cdda = -1;
+    cur->cdda_clock = -1;
+    cur->sound_clock = -1;
     cur->cdda_pause_fix = -1;
     cur->cdda_state_fix = -1;
     cur->cdi_hdr_fix = -1;
     cur->mute_pcm16 = -1;
     cur->aica_fast = -1;
+    cur->aica_rel_cull = -1;
     cur->adpcm_loop = -1;
     cur->bg_poly = -1;
     cur->layer_sort = -1;
@@ -2273,6 +2458,7 @@ static void preset_clear(GamePreset* cur)
     cur->arm7_str_align = -1;
     cur->arm7_reset_fix = -1;
     cur->aica_race = -1;
+    cur->aica_dma_read = -1;
     cur->aica_ca_clamp = -1;
     cur->aica_lpf = -1;
     cur->aica_sa_fix = -1;
@@ -2304,6 +2490,7 @@ static void preset_clear(GamePreset* cur)
     cur->cable      = -1;
     cur->flash_broadcast = -1;
     cur->disc_census = -1;
+    cur->scene_log = -1;
     cur->gdrom_delay = -1;
     cur->blockcopy    = -1;
     cur->jit_fsqrt    = -1;
@@ -2318,14 +2505,24 @@ static void preset_clear(GamePreset* cur)
     cur->gdrom_spinup = -1;
     cur->rtc_host = -1;
     cur->idle_kamui = -1;
+    cur->idle_hook = -1;
     cur->idle_shinobi = -1;
     cur->idle_x3 = -1;
+    cur->mmio64_fix = -1;
     cur->flash_chip = -1;
     cur->flash_save = -1;
     cur->inf_vtx = -1;
+    cur->far_clamp = -1;
     cur->sched = -1;
     cur->tex_wrap_guard = -1;
     cur->tex_clamp_fix  = -1;
+    cur->tlut_fix       = -1;
+    cur->pal_stride_fix = -1;
+    cur->decal_fix      = -1;
+    cur->ta_arena_fix   = -1;
+    cur->ta_ctx_fix     = -1;
+    cur->vbl_fb_fix     = -1;
+    cur->vbl_flip_fix   = -1;
     cur->strip_dedup    = -1;
     cur->debug_fb2d = -1;
     cur->debug_message = -1;
@@ -2412,11 +2609,14 @@ static void preset_apply_fields(const GamePreset* p)
     if (p->tmem_cache     >= 0) { g_tmem_cache_preset    = p->tmem_cache;      printf("  tmem_cache     -> %d\n", p->tmem_cache);     }
     if (p->show_fps       >= 0) { g_show_fps_overlay     = p->show_fps;        printf("  show_fps       -> %d\n", p->show_fps);       }
     if (p->cdda           >= 0) { g_cdda_preset          = p->cdda;            printf("  cdda           -> %d\n", p->cdda);           }
+    if (p->cdda_clock     >= 0) { g_cdda_clock_preset    = p->cdda_clock;      printf("  cdda_clock     -> %d\n", p->cdda_clock);     }
+    if (p->sound_clock    >= 0) { g_sound_clock_preset   = p->sound_clock;     printf("  sound_clock    -> %d\n", p->sound_clock);    }
     if (p->cdda_pause_fix >= 0) { g_cdda_pause_fix_preset = p->cdda_pause_fix; printf("  cdda_pause_fix -> %d\n", p->cdda_pause_fix); }
     if (p->cdda_state_fix >= 0) { g_cdda_state_fix_preset = p->cdda_state_fix; printf("  cdda_state_fix -> %d\n", p->cdda_state_fix); }
     if (p->cdi_hdr_fix    >= 0) { g_cdi_hdr_fix_preset    = p->cdi_hdr_fix;    printf("  cdi_hdr_fix    -> %d\n", p->cdi_hdr_fix);    }
     if (p->mute_pcm16     >= 0) { g_mute_pcm16_preset    = p->mute_pcm16;      printf("  mute_pcm16     -> %d\n", p->mute_pcm16);     }
     if (p->aica_fast      >= 0) { g_aica_fast_preset     = p->aica_fast;       printf("  aica_fast      -> %d\n", p->aica_fast);      }
+    if (p->aica_rel_cull  >= 0) { g_aica_rel_cull_preset = p->aica_rel_cull;   printf("  aica_rel_cull  -> %d\n", p->aica_rel_cull);  }
     if (p->adpcm_loop     >= 0) { g_adpcm_loop_preset    = p->adpcm_loop;      printf("  adpcm_loop     -> %d\n", p->adpcm_loop);     }
     if (p->bg_poly        >= 0) { g_bg_poly_preset       = p->bg_poly;         printf("  bg_poly        -> %d\n", p->bg_poly);        }
     if (p->layer_sort     >= 0) { g_layer_sort_preset    = p->layer_sort;      printf("  layer_sort     -> %d\n", p->layer_sort);     }
@@ -2447,6 +2647,7 @@ static void preset_apply_fields(const GamePreset* p)
     if (p->arm7_str_align >= 0) { g_arm7_str_align_preset = p->arm7_str_align; printf("  arm7_str_align -> %d\n", p->arm7_str_align); }
     if (p->arm7_reset_fix >= 0) { g_arm7_reset_fix_preset = p->arm7_reset_fix; printf("  arm7_reset_fix -> %d\n", p->arm7_reset_fix); }
     if (p->aica_race      >= 0) { g_aica_race_preset      = p->aica_race;      printf("  aica_race      -> %d\n", p->aica_race);      }
+    if (p->aica_dma_read  >= 0) { g_aica_dma_read_preset  = p->aica_dma_read;  printf("  aica_dma_read  -> %d\n", p->aica_dma_read);  }
     if (p->aica_ca_clamp  >= 0) { g_aica_ca_clamp_preset  = p->aica_ca_clamp;  printf("  aica_ca_clamp  -> %d\n", p->aica_ca_clamp);  }
     if (p->aica_lpf >= 0) { g_aica_lpf_preset = p->aica_lpf; printf("  aica_lpf -> %d\n", p->aica_lpf); }
     if (p->aica_sa_fix >= 0) { g_aica_sa_fix_preset = p->aica_sa_fix; printf("  aica_sa_fix -> %d\n", p->aica_sa_fix); }
@@ -2478,6 +2679,7 @@ static void preset_apply_fields(const GamePreset* p)
     if (p->cable          >= 0) { g_cable_preset          = p->cable;          printf("  cable          -> %d\n", p->cable);          }
     if (p->flash_broadcast >= 0) { g_flash_broadcast_preset = p->flash_broadcast; printf("  flash_broadcast -> %d\n", p->flash_broadcast); }
     if (p->disc_census    >= 0) { g_disc_census_preset    = p->disc_census;    printf("  disc_census    -> %d\n", p->disc_census);    }
+    if (p->scene_log      >= 0) { g_scene_log_preset      = p->scene_log;      printf("  scene_log      -> %d\n", p->scene_log);      }
     if (p->gdrom_delay    >= 0) { g_gdrom_delay           = p->gdrom_delay;    printf("  gdrom_delay    -> %d\n", p->gdrom_delay);    }
     if (p->blockcopy      >= 0) { g_blockcopy_preset      = p->blockcopy;      printf("  blockcopy      -> %d\n", p->blockcopy);      }
     if (p->jit_fsqrt      >= 0) { g_jit_fsqrt_preset      = p->jit_fsqrt;      printf("  jit_fsqrt      -> %d\n", p->jit_fsqrt);      }
@@ -2492,14 +2694,24 @@ static void preset_apply_fields(const GamePreset* p)
     if (p->gdrom_spinup   >= 0) { g_gdrom_spinup_preset   = p->gdrom_spinup;   printf("  gdrom_spinup   -> %d\n", p->gdrom_spinup);   }
     if (p->rtc_host       >= 0) { g_rtc_host_preset       = p->rtc_host;       printf("  rtc_host       -> %d\n", p->rtc_host);       }
     if (p->idle_kamui     >= 0) { g_idle_kamui_preset     = p->idle_kamui;     printf("  idle_kamui     -> %d\n", p->idle_kamui);     }
+    if (p->idle_hook      >= 0) { g_idle_hook_preset      = p->idle_hook;      printf("  idle_hook      -> %d\n", p->idle_hook);      }
     if (p->idle_shinobi   >= 0) { g_idle_shinobi_preset   = p->idle_shinobi;   printf("  idle_shinobi   -> %d\n", p->idle_shinobi);   }
     if (p->idle_x3        >= 0) { g_idle_x3_preset        = p->idle_x3;        printf("  idle_x3        -> %d\n", p->idle_x3);        }
+    if (p->mmio64_fix     >= 0) { g_mmio64_fix_preset     = p->mmio64_fix;     printf("  mmio64_fix     -> %d\n", p->mmio64_fix);     }
     if (p->flash_chip     >= 0) { g_flash_chip_preset     = p->flash_chip;     printf("  flash_chip     -> %d\n", p->flash_chip);     }
     if (p->flash_save     >= 0) { g_flash_save_preset     = p->flash_save;     printf("  flash_save     -> %d\n", p->flash_save);     }
     if (p->inf_vtx        >= 0) { g_inf_vtx_preset        = p->inf_vtx;        printf("  inf_vtx        -> %d\n", p->inf_vtx);        }
+    if (p->far_clamp      >= 0) { g_far_clamp_preset      = p->far_clamp;      printf("  far_clamp      -> %d\n", p->far_clamp);      }
     if (p->sched          >= 0) { g_sched_preset          = p->sched;          printf("  sched          -> %d\n", p->sched);          }
     if (p->tex_wrap_guard >= 0) { g_tex_wrap_guard_preset = p->tex_wrap_guard; printf("  tex_wrap_guard -> %d\n", p->tex_wrap_guard); }
     if (p->tex_clamp_fix  >= 0) { g_tex_clamp_fix_preset  = p->tex_clamp_fix;  printf("  tex_clamp_fix  -> %d\n", p->tex_clamp_fix);  }
+    if (p->tlut_fix       >= 0) { g_tlut_fix_preset       = p->tlut_fix;       printf("  tlut_fix       -> %d\n", p->tlut_fix);       }
+    if (p->pal_stride_fix >= 0) { g_pal_stride_fix_preset = p->pal_stride_fix; printf("  pal_stride_fix -> %d\n", p->pal_stride_fix); }
+    if (p->decal_fix      >= 0) { g_decal_fix_preset      = p->decal_fix;      printf("  decal_fix      -> %d\n", p->decal_fix);      }
+    if (p->ta_arena_fix   >= 0) { g_ta_arena_fix_preset   = p->ta_arena_fix;   printf("  ta_arena_fix   -> %d\n", p->ta_arena_fix);   }
+    if (p->ta_ctx_fix     >= 0) { g_ta_ctx_fix_preset     = p->ta_ctx_fix;     printf("  ta_ctx_fix     -> %d\n", p->ta_ctx_fix);     }
+    if (p->vbl_fb_fix     >= 0) { g_vbl_fb_fix_preset     = p->vbl_fb_fix;     printf("  vbl_fb_fix     -> %d\n", p->vbl_fb_fix);     }
+    if (p->vbl_flip_fix   >= 0) { g_vbl_flip_fix_preset   = p->vbl_flip_fix;   printf("  vbl_flip_fix   -> %d\n", p->vbl_flip_fix);   }
     if (p->strip_dedup    >= 0) { g_strip_dedup_preset    = p->strip_dedup;    printf("  strip_dedup    -> %d\n", p->strip_dedup);    }
     if (p->debug_fb2d     >= 0) { g_debug_fb2d            = p->debug_fb2d;     printf("  debug_log_framebuffer2d -> %d\n", p->debug_fb2d); }
     if (p->debug_message  >= 0) { g_debug_message         = p->debug_message;  printf("  debug_message  -> %d\n", p->debug_message);  }
@@ -2745,4 +2957,46 @@ void game_presets_apply(const char* filepath)
     // Pass 2: first per-game section with an alias contained in the filename
     if (!stream_apply(lower, false))
         printf("[game_presets] No preset matched for: %s\n", filename);
+}
+
+// ---------------------------------------------------------------------------
+// Public: apply, preset chosen by name (command-line "-preset <name>")
+// ---------------------------------------------------------------------------
+
+void game_presets_apply_named(const char* filepath, const char* preset)
+{
+    // "auto" / nothing = the normal filename match.
+    if (!preset || !*preset || key_eq(preset, "auto"))
+    {
+        game_presets_apply(filepath);
+        return;
+    }
+
+    g_matched_preset_name[0] = '\0';
+    g_matched_preset_is_wiiu = false;
+
+    if (!s_cfg_path[0])
+        return;
+
+    // Same two passes as game_presets_apply(): [default] first, then the first
+    // section with a matching alias. Only the haystack differs -- the name the
+    // launcher gave us instead of the disc filename -- so "powerstone" lands on
+    // [powerstone] and "shenmue2" on [shenmue2] ahead of [shenmue], exactly as
+    // a file called that would.
+    char lower[MAX_KEYWORD_LEN];
+    strncpy(lower, preset, sizeof(lower) - 1);
+    lower[sizeof(lower) - 1] = '\0';
+    str_tolower_inplace(lower);
+
+    printf("[game_presets] Forced preset from command line: '%s'\n", lower);
+
+    stream_apply(NULL, true);
+
+    if (stream_apply(lower, false))
+        return;
+
+    // Unknown name: better to boot with the preset the filename would have
+    // picked than with bare defaults.
+    printf("[game_presets] No section named '%s' -- falling back to the filename\n", lower);
+    game_presets_apply(filepath);
 }
