@@ -1,4 +1,5 @@
 #include "types.h"
+extern volatile unsigned g_guest_bad_access;   // dc/dc.cpp
 #include "sh4_internal_reg.h"
 
 #include "dc/sh4/bsc.h"
@@ -529,6 +530,7 @@ T FASTCALL ReadMem_area7(u32 addr)
 
 	// EMUERROR2("ReadMem_area7 not implemented, addr=0x%x", addr);
 	// printf instead of EMUERROR because tiny freeze otherwise
+	g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
 	printf("ReadMem_area7 not implemented, addr=0x%x\n", addr);
 	return 0;
 }

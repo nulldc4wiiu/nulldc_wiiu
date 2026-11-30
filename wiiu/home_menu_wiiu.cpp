@@ -682,6 +682,48 @@ static int run_menu()
     return result == ROW_PICKER ? 1 : result == ROW_QUIT ? 2 : result == ROW_RESTART ? 3 : 0;
 }
 
+// the crash guard's page (main_wiiu.cpp crash_guard_tick): the game has crashed, these are the ways out; there is
+// no going back to it, so B and HOME leave the page open. Same return values as run_menu: 1 the game list, 2 the
+// Wii U Menu, 3 restart
+int wiiu_crash_menu(const char *why)
+{
+    struct Row { int id; const char *label, *help; };
+    const Row rows[] = {
+        { ROW_PICKER, "Quit to the game list", why },
+        { ROW_RESTART, "Restart the game", why },
+        { ROW_QUIT, "Quit to the Wii U Menu", why } };
+    const int n = (int)(sizeof(rows) / sizeof(rows[0]));
+    const char *labels[n];
+    for (int i = 0; i < n; i++)
+        labels[i] = rows[i].label;
+    uint32_t w, h;
+    wiiu_menu_size(&w, &h);
+    std::vector<uint32_t> px(w * h);
+    printf("[guard] crash page open: %s\n", why);
+    wiiu_emu_pause(true);
+    wiiu_rumble_stop();
+    int sel = 0, r;
+    do
+    {
+        bool home = false;
+        r = run_page(px, w, h, n, sel, [&](uint32_t *p, int s) {
+            wiiu_menu_draw(p, "The game crashed", labels, n, s, rows[s].help);
+        }, &home);
+    } while (r < 0);
+    const int result = rows[r].id;
+    wiiu_gx2_hide_ui();
+    label_now.clear();
+    if (result == ROW_RESTART)
+        if (FILE *f = fopen("fs:/vol/external01/wiiu/nulldc/restart.txt", "w"))
+        {
+            fprintf(f, "%s\n", selectedFilePath);
+            fclose(f);
+        }
+    wiiu_emu_pause(false);
+    printf("[guard] crash page closed (%d)\n", result);
+    return result == ROW_PICKER ? 1 : result == ROW_QUIT ? 2 : result == ROW_RESTART ? 3 : 0;
+}
+
 // at a game's start, when home_menu is on
 void wiiu_home_menu_start()
 {

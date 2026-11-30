@@ -11,7 +11,9 @@
 //   exp_*             the speed switches the options page sets: exp_gx2_core and exp_aica_thread take a core
 //                     (0: the emulator's own, 1: core 0, 2: core 2), the others 0|1 (see README-WiiU.md)
 //   g_<name>=<int>    override any int preset from wii/main.cpp, e.g. g_dynarec_preset=0 for the interpreter
-//   sdlog=1           write the log to sd:/wiiu/nulldc/log.txt as well
+//   sdlog=1           write the log to sd:/wiiu/nulldc/log.txt as well (once a second, at most 500 lines a second)
+//   sdlog_max_mb=<n>  where log.txt stops (default 16)
+//   crash_guard=0     don't stop a crashed game with the "The game crashed" page (see crash_guard_tick)
 // Output (stdout/stderr) goes to OSReport; the SD card gets one summary line per run in last_run.txt.
 // The emulator runs on the codegen core, where the SH4 JIT's code has to execute.
 #include <coreinit/codegen.h>
@@ -19,6 +21,7 @@
 #include <coreinit/debug.h>
 #include <coreinit/event.h>
 #include <coreinit/exception.h>
+#include <coreinit/mutex.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <sys/iosupport.h>
@@ -139,6 +142,8 @@ static void print_crash()
         WLOG("[crash] fastmem refused a patch: reason %u at %08x insn %08x dar %08x", fm_reason, fm_pc, fm_insn, fm_dar);
 }
 
+void wiiu_log_flush();   // below, with the log
+
 // a second-by-second report from a thread on another core that waits on nothing the emulator or the GX2 thread
 // use, so it still speaks when either of them hangs: what the GX2 thread is doing and since when, and whether the
 // emulator moves (vblanks, renders, PC)
@@ -196,6 +201,7 @@ static int watchdog(int, const char **)
             print_crash();
             crash_printed = true;
         }
+        wiiu_log_flush();   // once a second, and right after a crash report
         const char *stage = (const char *)wiiu_gx2_stage;
         const u32 frames = wiiu_gx2_frames_done, vb = wiiu_vblanks;
         same = (frames == last_frames && stage == last_stage) ? same + 1 : 0;
@@ -365,9 +371,119 @@ static void marker(const char *where)
     OSReport("[nulldc] reached %s\n", where);
 }
 
+// log.txt (sdlog=1) is kept gentle on the SD card, because a frozen console gets switched off mid-write and every
+// write in flight then can cost the card lost clusters:
+// - written out once a second (the watchdog flushes too, so a freeze loses at most the last second), not per line
+// - at most LOG_LINES_PER_S lines a second: a crashed game logs thousands (bad opcodes, unmapped reads), which are
+//   left out with a count instead
+// - it stops at sdlog_max_mb (default 16)
+// The lock keeps lines whole when several threads print at once (it gives up after 20 ms rather than wait on a
+// thread that stopped holding it).
+static OSMutex log_lock;
+static bool log_lock_ready;
+static u32 log_bytes, log_max_bytes = 16u << 20;
+static bool log_full;
+static OSTime log_flushed, log_second;
+static u32 log_lines_this_second, log_left_out;
+static const u32 LOG_LINES_PER_S = 500;
+static volatile bool log_each_line;   // quitting: every line goes to the card at once (the last ones tell why a quit hangs)
+static bool log_lock_take()
+{
+    if (!log_lock_ready)
+        return false;
+    for (int i = 0; i < 200; i++)
+    {
+        if (OSTryLockMutex(&log_lock))
+            return true;
+        OSSleepTicks(OSMicrosecondsToTicks(100));
+    }
+    return false;
+}
+static void log_put(const char *text)
+{
+    const int n = fprintf(log_file, "%llu %s\n", (unsigned long long)OSTicksToMilliseconds(OSGetSystemTime()), text);
+    if (n > 0)
+        log_bytes += (u32)n;
+}
+static bool log_own_line(const std::string &line)
+{
+    static const char *const tags[] = { "[wiiu]", "[home]", "[guard]", "[save]", "[picker]", "[state]", "[FLASH]",
+                                        "[disc]", "[watch]", "[settings]", "[aica]", "[audio]", "[gx2]" };
+    for (const char *t : tags)
+        if (!line.compare(0, strlen(t), t))
+            return true;
+    return false;
+}
+static void log_line(const std::string &line)
+{
+    OSReport("%s\n", line.c_str());
+    if (!log_file || log_full)
+        return;
+    const OSTime now = OSGetSystemTime();
+    if (now - log_second >= (OSTime)OSSecondsToTicks(1))
+    {
+        log_second = now;
+        log_lines_this_second = 0;
+        if (log_left_out)
+        {
+            char note[96];
+            snprintf(note, sizeof(note), "[log] %u lines left out (more than %u a second)", log_left_out,
+                     LOG_LINES_PER_S);
+            log_put(note);
+            log_left_out = 0;
+        }
+    }
+    // nullDC's own lines ("[wiiu]", "[home]", "[guard]", ...) always go in: the cap is for the emulated game's
+    // noise, and in a crash those lines tell what happened (a crash page's line was once left out)
+    if (++log_lines_this_second > LOG_LINES_PER_S && !log_own_line(line))
+    {
+        log_left_out++;
+        return;
+    }
+    log_put(line.c_str());
+    if (log_bytes >= log_max_bytes)
+    {
+        log_put("[log] log.txt is full (sdlog_max_mb); nothing more is written this run");
+        fflush(log_file);
+        log_full = true;
+        return;
+    }
+    if (log_each_line || now - log_flushed >= (OSTime)OSSecondsToTicks(1))
+    {
+        log_flushed = now;
+        fflush(log_file);
+    }
+}
+// at exit: no thread writes to the file once it is closed
+static void log_close()
+{
+    const bool locked = log_lock_take();
+    if (log_file)
+    {
+        if (log_left_out)
+            fprintf(log_file, "[log] %u lines left out (more than %u a second)\n", log_left_out, LOG_LINES_PER_S);
+        fclose(log_file);
+    }
+    log_file = nullptr;
+    if (locked)
+        OSUnlockMutex(&log_lock);
+}
+// the watchdog, once a second, and the exit
+void wiiu_log_flush()
+{
+    if (!log_lock_take())
+        return;   // busy: the writer flushes once a second anyway
+    if (log_file)   // checked under the lock: the exit may have just closed it
+    {
+        fflush(log_file);
+        log_flushed = OSGetSystemTime();
+    }
+    OSUnlockMutex(&log_lock);
+}
 static ssize_t log_write(struct _reent *reent, void *fd, const char *ptr, size_t len)
 {
     static std::string line;
+    const bool locked = log_lock_take();
     for (size_t i = 0; i < len; i++)
     {
         if (ptr[i] != '\n')
@@ -375,14 +491,11 @@ static ssize_t log_write(struct _reent *reent, void *fd, const char *ptr, size_t
             line += ptr[i];
             continue;
         }
-        OSReport("%s\n", line.c_str());
-        if (log_file)
-        {
-            fprintf(log_file, "%llu %s\n", (unsigned long long)OSTicksToMilliseconds(OSGetSystemTime()), line.c_str());
-            fflush(log_file);
-        }
+        log_line(line);
         line.clear();
     }
+    if (locked)
+        OSUnlockMutex(&log_lock);
     return len;
 }
 
@@ -555,7 +668,21 @@ static void load_wiiu_cfg()
         else if (!strcmp(key, "exp_ps_ftrv"))
             g_exp_ps_ftrv = atoi(value);
         else if (!strcmp(key, "sdlog") && atoi(value))
-            log_file = fopen(NULLDC_HOME "log.txt", "w");   // full log on the SD card too (many small writes)
+        {
+            if (!log_lock_ready)
+            {
+                OSInitMutex(&log_lock);
+                log_lock_ready = true;
+            }
+            log_file = fopen(NULLDC_HOME "log.txt", "w");   // full log on the SD card too (see log_line)
+        }
+        else if (!strcmp(key, "sdlog_max_mb") && atoi(value) > 0)
+            log_max_bytes = (u32)atoi(value) << 20;   // where log.txt stops (default 16)
+        else if (!strcmp(key, "crash_guard"))
+        {
+            extern int wiiu_crash_guard;
+            wiiu_crash_guard = atoi(value);
+        }
         else
         {
             bool found = false;
@@ -625,6 +752,78 @@ void wiiu_emu_pause(bool pause)
 void wiiu_home_menu_start();
 void wiiu_home_menu_acquired();
 int wiiu_home_menu_tick();
+int wiiu_crash_menu(const char *why);   // home_menu_wiiu.cpp
+
+// ---- the crash guard (crash_guard=0 in wiiu.cfg turns it off) ----
+// A crashed game used to leave a frozen picture (or one sound looping) with nullDC still running, so it got switched
+// off at the power button, mid-write for the log and the saves. Once a second this looks for the two ways a game
+// has been seen to crash, and then opens a page with the ways out (main loop below):
+// - the game runs through memory it never touches when it works: unknown opcodes, unmapped reads (dc/mem, dc/sh4
+//   count them in g_guest_bad_access), over GUARD_BAD_PER_S a second for GUARD_SECONDS seconds in a row
+// - the game asks the Dreamcast for a system reset (SB_SFRES, after an error) after it has drawn, and draws nothing
+//   for GUARD_SECONDS * 2 seconds after: nullDC can't reset a running game, so its CPU only spins
+// - after the game has drawn, the CPU is outside main RAM's cached window (8c000000-8cffffff, where games and the
+//   BIOS's system calls run) and nothing is drawn, GUARD_STUCK_SECONDS samples in a row: Plasma Sword was found
+//   spinning at 0000011c (boot ROM) and 0c000008 that way
+int wiiu_crash_guard = 1;
+extern volatile unsigned g_guest_bad_access;   // dc/dc.cpp
+extern volatile bool g_guest_reset_requested;
+static const u32 GUARD_BAD_PER_S = 1000, GUARD_SECONDS = 3, GUARD_STUCK_SECONDS = 5;
+// seconds: the run's clock. A crashed game can hold this loop up for many seconds at a time (Star Gladiator 2 spent
+// 16 s in one DMA over unmapped addresses), so the rules count the seconds that passed, not the calls
+static const char *crash_guard_tick(u32 renders, u32 pc, int seconds)
+{
+    static bool fired;
+    static int last_seconds = -1;
+    static u32 bad_seen, bad_secs, reset_renders, reset_secs, stuck_renders, stuck_secs;
+    static bool reset_watch;
+    if (!wiiu_crash_guard || fired)
+        return nullptr;
+    const u32 passed = last_seconds < 0 || seconds <= last_seconds ? 1 : (u32)(seconds - last_seconds);
+    last_seconds = seconds;
+    const u32 bad = g_guest_bad_access, new_bad = bad - bad_seen;
+    bad_seen = bad;
+    bad_secs = new_bad >= GUARD_BAD_PER_S * passed ? bad_secs + passed : 0;
+    if (g_guest_reset_requested)
+    {
+        g_guest_reset_requested = false;
+        reset_watch = renders > 0;   // a reset before the game drew anything is the BIOS's own (Rez)
+        reset_renders = renders;
+        reset_secs = 0;
+    }
+    if (reset_watch)
+    {
+        if (renders != reset_renders)
+            reset_watch = false;   // drawing again: it recovered
+        else
+            reset_secs += passed;
+    }
+    const bool outside = ((pc >> 24) & 0xff) != 0x8c && ((pc >> 24) & 0xff) != 0xac;   // not main RAM (cached, uncached)
+    if (renders > 0 && outside && (stuck_secs == 0 || renders == stuck_renders))
+    {
+        if (!stuck_secs)
+            stuck_renders = renders;
+        stuck_secs += passed;
+    }
+    else
+        stuck_secs = 0;
+    const char *why = nullptr;
+    if (stuck_secs >= GUARD_STUCK_SECONDS)
+        why = "It stopped drawing and its CPU is stuck outside the game's code (an emulation bug).";
+    else if (bad_secs >= GUARD_SECONDS)
+        why = "It ran into memory a working game never touches (an emulation bug), so it can't go on.";
+    else if (reset_watch && reset_secs >= GUARD_SECONDS * 2)
+        why = "It asked the Dreamcast to restart after an error, which nullDC can't do mid-game.";
+    if (why)
+    {
+        fired = true;
+        printf("[guard] the game crashed: pc %08x, %u bad accesses in the last second, reset asked %d, stuck %u s; %s\n",
+               pc, new_bad, (int)reset_watch, stuck_secs, why);
+        void wiiu_log_flush();
+        wiiu_log_flush();
+    }
+    return why;
+}
 void wiiu_rumble_tick(uint32_t frame);   // rumble_wiiu.cpp
 void wiiu_overlay_tick();               // home_menu_wiiu.cpp: fast-forward and the labels
 void wiiu_rumble_stop();
@@ -734,6 +933,7 @@ int main(int argc, char **argv)
         while (WHBProcIsRunning())
             OSSleepTicks(OSMillisecondsToTicks(10));
         proc_running = false;
+        log_each_line = true;
         printf("[wiiu] exit: ProcUI says exit\n");
         // no OSJoinThread: if the GX2 thread doesn't finish, leave after 3 s anyway rather than stay stuck on the way
         // back to the menu
@@ -923,12 +1123,20 @@ static int app_main()
             last_report = seconds;
             printf("[wiiu] t=%d vblanks %u renders %u ta lists %u (sq %u dma %u) pc %08x%s\n", seconds, wiiu_vblanks,
                    wiiu_renders, wiiu_ta_lists, wiiu_ta_sq_blocks, wiiu_ta_dma_blocks, (u32)next_pc, wiiu_fastmem_status());
+            if (const char *why = video && emu_running ? crash_guard_tick(wiiu_renders, (u32)next_pc, seconds) : nullptr)
+                if (const int a = wiiu_crash_menu(why))
+                {
+                    home_relaunch = a == 1 || a == 3 ? a : 0;   // as the HOME menu's choices, below
+                    exit_requested_by_core = true;
+                }
             if (seconds % 5 == 0)
                 wiiu_disc_stats();
+
         }
         if (!done && (!emu_running || exit_requested_by_core))
         {
             done = true;
+            log_each_line = true;
             write_summary(seconds);
             stop_emulator(&thread);
             request_exit();
@@ -944,8 +1152,7 @@ static int app_main()
     wiiu_gx2_shutdown();
     stop_threads();
     printf("[wiiu] exit: graphics down\n");
-    if (log_file)
-        fclose(log_file);
+    log_close();
     app_done = true;
     if (!wiiu_exp_gx2_core)
         WHBProcShutdown();

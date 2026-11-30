@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include "picker/picker_core.h"   // safefile_commit, safefile_recover
 
 std::string wiiu_game_name(const char *disc);   // picker_wiiu.cpp
 extern char selectedFilePath[512];
@@ -205,10 +206,7 @@ int writer_main(int, const char **)
         ok = fclose(f) == 0 && ok;
     }
     if (ok)
-    {
-        remove(write_path);
-        ok = rename(tmp.c_str(), write_path) == 0;
-    }
+        ok = safefile_commit(tmp.c_str(), write_path) == 0;
     printf("[state] %s %s: %u bytes in %u ms\n", ok ? "wrote" : "COULDN'T write", write_path, (unsigned)write_size,
            (unsigned)OSTicksToMilliseconds(OSGetSystemTime() - t0));
     status = ok ? "Saved." : "Couldn't write the save state to the SD card.";
@@ -255,6 +253,7 @@ void do_load(int slot)
     std::vector<uint8_t> file;
     const std::string path = slot_path(slot);
     const OSTime t0 = OSGetSystemTime();
+    safefile_recover(path.c_str(), ".new");
     if (FILE *f = fopen(path.c_str(), "rb"))
     {
         fseek(f, 0, SEEK_END);
@@ -338,6 +337,7 @@ const char *wiiu_state_run(int op, int slot)
 std::string wiiu_state_slot_info(int slot)
 {
     Header h;
+    safefile_recover(slot_path(slot).c_str(), ".new");
     FILE *f = fopen(slot_path(slot).c_str(), "rb");
     if (!f)
         return "empty";

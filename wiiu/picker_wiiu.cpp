@@ -501,6 +501,7 @@ static int option_index(int i, const char *value)
 // a key=value file's value for key, or "" (gamecfg files; config.txt goes through picker_core)
 std::string wiiu_settings_get(const std::string &path, const char *key)
 {
+    safefile_recover(path.c_str(), ".new");
     FILE *f = fopen(path.c_str(), "r");
     if (!f)
         return "";
@@ -522,6 +523,7 @@ std::string wiiu_settings_get(const std::string &path, const char *key)
 bool wiiu_settings_set(const std::string &path, const char *key, const char *value)
 {
     std::vector<std::string> lines;
+    safefile_recover(path.c_str(), ".new");
     if (FILE *f = fopen(path.c_str(), "r"))
     {
         char line[256];
@@ -560,8 +562,7 @@ bool wiiu_settings_set(const std::string &path, const char *key, const char *val
     fclose(f);
     if (!ok)
         return false;
-    remove(path.c_str());
-    return rename(tmp.c_str(), path.c_str()) == 0;
+    return safefile_commit(tmp.c_str(), path.c_str()) == 0;
 }
 // config.txt (all games): through picker_core's own file, so the picker shows the same values
 std::string wiiu_config_path() { return settings_home + "config.txt"; }
@@ -626,6 +627,92 @@ void wiiu_picker_speed_options(const char *home, bool *gfx_core, bool *sound_cor
 
 // home: the data folder (ends in '/'), its config.txt and, by default, the content folder. path: the chosen file,
 // empty for the BIOS. False when the user quit.
+// Windows CE games freeze the whole console (README), past anything the crash guard can catch, so the game list
+// warns before one starts. The disc's header (IP.BIN, at the start of the GDI's track at LBA 45000) says so: its
+// peripherals field (7 hex digits at 0x38) has bit 0 set. Only GDIs are checked; other images start as before.
+static bool disc_uses_wince(const char *gdi_path)
+{
+    const size_t len = strlen(gdi_path);
+    if (len < 4 || strcasecmp(gdi_path + len - 4, ".gdi"))
+        return false;
+    FILE *g = fopen(gdi_path, "r");
+    if (!g)
+        return false;
+    std::string dir(gdi_path);
+    dir = dir.substr(0, dir.find_last_of('/') + 1);
+    char line[600], file[512] = "";
+    unsigned sector_size = 2352;
+    long offset = 0;
+    while (fgets(line, sizeof(line), g))
+    {
+        unsigned track, lba, ctrl, ss;
+        int used = 0;
+        if (sscanf(line, "%u %u %u %u %n", &track, &lba, &ctrl, &ss, &used) != 4 || lba != 45000)
+            continue;
+        const char *f = line + used;
+        const char *end;
+        if (*f == '"')
+        {
+            f++;
+            end = strchr(f, '"');
+        }
+        else
+            end = f + strcspn(f, " \t\r\n");
+        if (!end || end - f >= (long)sizeof(file))
+            break;
+        memcpy(file, f, end - f);
+        file[end - f] = 0;
+        offset = strtol(end + (*end == '"'), nullptr, 10);
+        sector_size = ss;
+        break;
+    }
+    fclose(g);
+    if (!file[0])
+        return false;
+    FILE *t = fopen((dir + file).c_str(), "rb");
+    if (!t)
+        return false;
+    char hdr[0x40];
+    const bool got = !fseek(t, offset + (sector_size == 2352 ? 16 : 0), SEEK_SET) && fread(hdr, 1, sizeof(hdr), t) == sizeof(hdr);
+    fclose(t);
+    if (!got || memcmp(hdr, "SEGA SEGAKATANA", 15))
+        return false;
+    char periph[8];
+    memcpy(periph, hdr + 0x38, 7);
+    periph[7] = 0;
+    return (strtoul(periph, nullptr, 16) & 1) != 0;
+}
+
+// the warning: true when the player chose Start anyway (Back to the game list is selected first; B is the same)
+static bool wince_warning(std::vector<u32> &px)
+{
+    const char *const rows[] = { "Back to the game list", "Start anyway" };
+    const char *help = "nullDC can't run Windows CE games yet: this one would freeze the console until it is switched off.";
+    int sel = 0, drawn = -1;
+    u32 held = ~0u;   // the A that chose the game counts once released
+    while (wiiu_app_running())
+    {
+        const u32 b = read_buttons(), pressed = b & ~held;
+        held = b;
+        if (pressed & (PICKER_BTN_UP | PICKER_BTN_DOWN))
+            sel ^= 1;
+        if (pressed & PICKER_BTN_BACK)
+            return false;
+        if (pressed & PICKER_BTN_ACCEPT)
+            return sel == 1;
+        if (sel != drawn)
+        {
+            wiiu_menu_draw(px.data(), "This game needs Windows CE", rows, 2, sel, help);
+            for (u32 i = 0; i < W * H; i++)
+                px[i] |= 0xFF;   // opaque: nothing under the game list to show through
+            wiiu_gx2_show_ui(px.data(), W, H);
+            drawn = sel;
+        }
+        wiiu_gx2_frame();
+    }
+    return false;
+}
+
 bool wiiu_pick_game(const char *home, char *path, size_t size)
 {
     setup(home);
@@ -667,6 +754,18 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             break;
         if (ev == PICKER_CHOSE)
         {
+            const picker_entry *e = picker_core_selected();
+            if (disc_uses_wince(e->path))
+            {
+                const bool start = wince_warning(px);
+                printf("[picker] '%s' uses Windows CE: warned, %s\n", e->name, start ? "started anyway" : "back to the list");
+                if (!start)
+                {
+                    prev_btns = ~0u;   // the A or B that left the warning counts once released
+                    first = true;      // the list again
+                    continue;
+                }
+            }
             chosen = true;
             break;
         }

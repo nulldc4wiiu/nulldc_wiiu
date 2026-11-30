@@ -1,4 +1,5 @@
 #include "types.h"
+extern volatile unsigned g_guest_bad_access;   // dc/dc.cpp
 #include <string.h>
 #include <stdio.h>
 
@@ -343,6 +344,7 @@ u8* GetMemPtr(u32 Addr, u32 /*size*/)
 	// P4 – internal registers, never directly addressable
 	if (((Addr >> 29) & 0x7) == 7)
 	{
+		g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
 		printf("GetMemPtr: P4 address 0x%08X is not directly mapped\n", Addr);
 		return nullptr;
 	}
@@ -357,10 +359,12 @@ u8* GetMemPtr(u32 Addr, u32 /*size*/)
 		if (Addr <= 0x001FFFFF)
 			return &bios_b[Addr];
 
+		g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
 		printf("GetMemPtr: Area 0 address 0x%08X is outside BIOS range\n", Addr);
 		return nullptr;
 
 	default:
+		g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
 		printf("GetMemPtr: unsupported area for address 0x%08X\n", Addr);
 		return nullptr;
 	}

@@ -1,4 +1,5 @@
 #include "types.h"
+extern volatile unsigned g_guest_bad_access;   // dc/dc.cpp
 #include "sh4_mem.h"
 #include "sb.h"
 #include "dc/pvr/pvr_if.h"
@@ -341,6 +342,7 @@ void FASTCALL WriteMem_area0(u32 addr, T data)
 	{
     // EMUERROR4("Write to Boot ROM (read-only), addr=%x, data=%x, sz=%d", addr, data, sz);
     // printf instead of EMUERROR because tiny freeze otherwise
+		g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
 		printf("Write to Boot ROM (read-only), addr=%x, data=%x, sz=%d\n", addr, data, sz);
 		return;
 	}

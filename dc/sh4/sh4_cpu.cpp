@@ -4,6 +4,7 @@
 */
 
 #include "types.h"
+extern volatile unsigned g_guest_bad_access;   // dc/dc.cpp
 #include "dc/pvr/pvr_if.h"
 #include "sh4_interpreter.h"
 #include "dc/sh4/rec_v2/ccall_census.h"
@@ -67,6 +68,7 @@ bool sh4_sleeping;
 
 void cpu_iNimp(u32 op, const char* info)
 {
+	g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
 	printf("Unimplemented opcode: 0x%04X : %s\n", op, info);
 }
 

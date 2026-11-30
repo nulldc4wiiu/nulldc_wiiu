@@ -11,6 +11,7 @@
 // ---------------------------------------------------------------------------
 
 #include "_vmem.h"
+extern volatile unsigned g_guest_bad_access;   // dc/dc.cpp
 #include "dc/aica/aica_if.h"
 #include "dc/pvr/pvr_if.h"
 #include "sh4_mem.h"
@@ -260,18 +261,21 @@ static bool should_log_unmapped(u32 addr)
 
 u8 fastcall _vmem_ReadMem8_not_mapped(u32 addr)
 {
+    g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
     if (should_log_unmapped(addr))
         printf("[vmem] Read8  from unmapped 0x%08X\n", addr);
     return (u8)MEM_ERROR_RETURN_VALUE;
 }
 u16 fastcall _vmem_ReadMem16_not_mapped(u32 addr)
 {
+    g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
     if (should_log_unmapped(addr))
         printf("[vmem] Read16 from unmapped 0x%08X\n", addr);
     return (u16)MEM_ERROR_RETURN_VALUE;
 }
 u32 fastcall _vmem_ReadMem32_not_mapped(u32 addr)
 {
+    g_guest_bad_access++;   // the crash guard (main_wiiu.cpp)
     if (should_log_unmapped(addr))
         printf("[vmem] Read32 from unmapped 0x%08X\n", addr);
     return (u32)MEM_ERROR_RETURN_VALUE;

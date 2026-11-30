@@ -98,6 +98,7 @@ void picker_core_init(const picker_cfg *cfg)
     else
         snprintf(g_content, sizeof(g_content), "%s/%ss", cfg->data_dir, cfg->content_noun);
     snprintf(g_config_path, sizeof(g_config_path), "%s/config.txt", cfg->data_dir);
+    safefile_recover(g_config_path, ".new");
     f = fopen(g_config_path, "r");
     if (f) {
         while (fgets(line, sizeof(line), f)) {
@@ -118,15 +119,18 @@ void picker_core_init(const picker_cfg *cfg)
         }
         fclose(f);
     } else {
+        char tmp[sizeof(g_config_path) + 8];
         mkdirs(cfg->data_dir);
-        f = fopen(g_config_path, "w");
+        snprintf(tmp, sizeof(tmp), "%s.new", g_config_path);
+        f = fopen(tmp, "w");
         if (f) {
             fprintf(f,
                     "# %s config\n"
                     "content=%s\n"
                     "# autoload=PATH   # boot straight into one %s\n",
                     cfg->app_name, g_content, cfg->content_noun);
-            fclose(f);
+            if (fclose(f) == 0)
+                safefile_commit(tmp, g_config_path);
         }
     }
     mkdirs(g_content);
@@ -162,6 +166,7 @@ static void save_option(int i)
     FILE *f;
     if (o->transient)
         return;   /* this run only */
+    safefile_recover(g_config_path, ".new");
     f = fopen(g_config_path, "r");
     text[0] = 0;
     if (f) {
@@ -176,10 +181,18 @@ static void save_option(int i)
     }
     if (!found)
         snprintf(text + n, sizeof(text) - n, "%s=%s\n", o->key, o->values[g_opt[i]]);
-    f = fopen(g_config_path, "w");
-    if (f) {
-        fputs(text, f);
-        fclose(f);
+    {
+        char tmp[sizeof(g_config_path) + 8];
+        int ok;
+        snprintf(tmp, sizeof(tmp), "%s.new", g_config_path);
+        f = fopen(tmp, "w");
+        if (f) {
+            ok = fputs(text, f) >= 0;
+            if (fclose(f) == 0 && ok)
+                safefile_commit(tmp, g_config_path);
+            else
+                remove(tmp);
+        }
     }
 }
 
@@ -440,4 +453,31 @@ int picker_core_help_lines(const char **lines, int max)
             lines[i] = l[i];
     }
     return n < max ? n : max;
+}
+
+/* ---- saves that survive a cut power (picker_core.h) ---- */
+int safefile_commit(const char *tmp, const char *path)
+{
+    remove(path);
+    if (rename(tmp, path) == 0)
+        return 0;
+    printf("[save] couldn't rename %s to %s; the new file stays there\n", tmp, path);
+    return -1;
+}
+
+void safefile_recover(const char *path, const char *suffix)
+{
+    char tmp[600];
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fclose(f);
+        return;   /* the file is there: a leftover <path><suffix> is an unfinished write, ignored */
+    }
+    snprintf(tmp, sizeof(tmp), "%s%s", path, suffix);
+    f = fopen(tmp, "rb");
+    if (!f)
+        return;
+    fclose(f);
+    if (rename(tmp, path) == 0)
+        printf("[save] %s was missing (power cut while saving?); put back from %s\n", path, tmp);
 }

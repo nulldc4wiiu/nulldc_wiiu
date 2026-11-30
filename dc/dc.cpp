@@ -270,8 +270,14 @@ bool SoftReset_DC()
  * zeroes RAM (only the non-manual path does), so unlike ResetDC() there is
  * no AICA-RAM-before-ARM7-reset ordering constraint here.
  */
+// the Wii U crash guard (wiiu/main_wiiu.cpp) watches these: accesses a running game never makes (bad opcodes,
+// unmapped memory), and a system reset asked for by the game, which nullDC can't carry out mid-game
+volatile unsigned g_guest_bad_access;
+volatile bool g_guest_reset_requested;
+
 void HollySoftReset()
 {
+	g_guest_reset_requested = true;
 	printf("Performing Holly soft reset (peripherals only, CPU keeps running)...\n");
 
 	plugins_Reset(true);
@@ -565,6 +571,29 @@ void LoadBiosFiles()
 	// Try to load saved flash first, fallback to default
 	s_flash_loaded = false;
 	char* flash_path = BuildFilePath(base_path, "dc_flash_wb.bin");
+	// the exit's save (dc_flash_save_at_exit) writes dc_flash_wb.tmp, removes the old file and renames: a power
+	// cut between the last two leaves only the .tmp, which is the newest flash, so it is put back
+	if (flash_path)
+	{
+		char* flash_tmp = BuildFilePath(base_path, "dc_flash_wb.tmp");
+		FILE* have = fopen(flash_path, "rb");
+		if (have)
+			fclose(have);
+		else if (flash_tmp)
+		{
+			FILE* t = fopen(flash_tmp, "rb");
+			long size = -1;
+			if (t)
+			{
+				fseek(t, 0, SEEK_END);
+				size = ftell(t);
+				fclose(t);
+			}
+			if (size == (long)FLASH_SIZE && rename(flash_tmp, flash_path) == 0)
+				printf("[FLASH] dc_flash_wb.bin was missing (power cut while saving?); put back from dc_flash_wb.tmp\n");
+		}
+		free(flash_tmp);
+	}
 	if (flash_path)
 	{
 		if (LoadFileToSh4Flashrom(flash_path))

@@ -112,6 +112,12 @@ const char *picker_core_option_value(int i);
 /* Sets option i to value index v in memory only (config.txt is unchanged): a per-game layer read after config.txt. */
 void picker_core_set_option(int i, int v);
 
+/* Saves that survive a cut power. A file is written whole to <path><suffix> and then put in place with
+ * safefile_commit; the Wii U can't rename onto an existing file, so the old one is removed first, and a power cut
+ * between the two steps leaves only <path><suffix>. safefile_recover, before a read, puts that file back. */
+int safefile_commit(const char *tmp, const char *path);   /* 0: done */
+void safefile_recover(const char *path, const char *suffix);
+
 #ifdef __cplusplus
 }
 #endif

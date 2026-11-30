@@ -33,7 +33,9 @@ are on by default; each turns off with 0, for testing a game that misbehaves:
 | `rt_width` | 960, 640 | 3D resolution (4:3) |
 | `disc_files` | number | GDI track files open at once (default 8): a track's file opens when it is read; 0: every track's file stays open, as before (a GDI with dozens of tracks then runs out of files) |
 | `audio_buffer` | milliseconds | the sound queue's target |
-| `sdlog` | 0, 1 | `1`: also write the log to `sd:/wiiu/nulldc/log.txt` |
+| `sdlog` | 0, 1 | `1`: also write the log to `sd:/wiiu/nulldc/log.txt` (written once a second, at most 500 lines a second) |
+| `sdlog_max_mb` | number | where `log.txt` stops (default 16) |
+| `crash_guard` | 1, 0 | `0`: no "The game crashed" page when a game crashes |
 | `home_menu`, `save_states`, `fast_forward`, `rumble`, `gun_v2` | 1, 0 | U2's HOME menu, its save state rows, fast-forward, the rumble packs, the touch gun and gun games turning the gun on; each on by default |
 | `ffwd` | 2, 3, 0 | fast-forward speed (0: as fast as it goes) |
 | `gun_cross` | 1, 0 | the Wii Remote guns' crosshairs |
