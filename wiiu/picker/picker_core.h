@@ -67,6 +67,8 @@ enum {
     PICKER_BTN_BACK = 64,         /* leaves the options page */
     PICKER_BTN_PAGE_UP = 128,     /* L / ZL: jump up one page */
     PICKER_BTN_PAGE_DOWN = 256,   /* R / ZR: jump down one page */
+    PICKER_BTN_PREV = 512,        /* Left in options: step option backward */
+    PICKER_BTN_GAME_CFG = 1024,   /* Right in game list: per-game settings */
 };
 
 /* What picker_core_input reports. */
@@ -97,6 +99,11 @@ const picker_entry *picker_core_entry(int i);   /* 0..count-1 */
 void picker_core_set_visible(int rows);
 /* Moves selection to the entry whose name matches `name` (if found). */
 void picker_core_select_name(const char *name);
+/* Direct selection helpers (used by GamePad touch). */
+void picker_core_set_sel(int idx);
+void picker_core_set_opt_sel(int idx);
+/* Restores all global options to defaults and updates config.txt safely. */
+void picker_core_reset_options(void);
 
 /* Feed the buttons held now and a millisecond clock; call every frame. Buttons held when the picker starts
  * only count once released (a press left over from the Wii U Menu). */

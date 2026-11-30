@@ -34,6 +34,9 @@ static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_
 namespace
 {
 int s_battery = -1;   // GamePad battery level (0: charging, 1..6: level)
+struct TouchTap { bool tapped; int x, y; };
+TouchTap s_tap = { false, 0, 0 };
+bool s_touch_was = false;
 
 // the core's buttons, as a set over all controllers
 u32 read_buttons()
@@ -49,11 +52,24 @@ u32 read_buttons()
         s_vs = vs;
         s_have_vs = true;
         s_battery = vs.battery;
+
+        VPADTouchData tp;
+        VPADGetTPCalibratedPoint(VPAD_CHAN_0, &tp, &s_vs.tpNormal);
+        const bool down = (tp.touched != 0 && tp.validity == VPAD_VALID);
+        if (down && !s_touch_was)
+        {
+            s_tap.tapped = true;
+            s_tap.x = (int)tp.x - 160;   // 960x720 centered in 1280x720 GamePad (4:3)
+            s_tap.y = (int)tp.y;
+        }
+        s_touch_was = down;
     }
     else if (s_have_vs)
     {
         s_vs.trigger = 0;
     }
+    const bool in_opts = picker_core_view()->options != 0;
+    const bool in_help = picker_core_view()->help != 0;
     if (s_have_vs)
     {
         const float ly = s_vs.leftStick.y;
@@ -62,12 +78,17 @@ u32 read_buttons()
         else if ((s_stick_dir == -1 && ly < 0.30f) || (s_stick_dir == 1 && ly > -0.30f))
             s_stick_dir = 0;
 
-        const bool in_opts = picker_core_view()->options != 0;
         const u32 trig = s_vs.trigger;
         const u32 active = trig ? trig : s_vs.hold;
 
-        if ((active & (VPAD_BUTTON_A | (in_opts ? (VPAD_BUTTON_RIGHT | VPAD_BUTTON_LEFT) : 0))))
+        if (active & VPAD_BUTTON_A)
             b |= PICKER_BTN_ACCEPT;
+        else if (in_opts && (active & VPAD_BUTTON_RIGHT))
+            b |= PICKER_BTN_ACCEPT;
+        else if (in_opts && (active & VPAD_BUTTON_LEFT))
+            b |= PICKER_BTN_PREV;
+        else if (!in_opts && !in_help && (active & VPAD_BUTTON_RIGHT))
+            b |= PICKER_BTN_GAME_CFG;
         else if (active & VPAD_BUTTON_B)
             b |= PICKER_BTN_BACK;
         else if (active & VPAD_BUTTON_X)
@@ -95,8 +116,7 @@ u32 read_buttons()
         const WiiuPad &p = pad[c];
         if (!p.connected)
             continue;
-        // libogc bits: Wii Remote up 0x0800, down 0x0400, A 0x0008, 1 0x0002, plus 0x1000, minus 0x0010;
-        // Classic/Pro up 0x0001, down 0x4000, A 0x0010, Y 0x0020, X 0x0008, L 0x2000, ZL 0x0080, R 0x0200, ZR 0x0004
+        // Classic/Pro: up 0x0001, left 0x0002, right 0x8000, down 0x4000, A 0x0010, Y 0x0020, X 0x0008, L 0x2000, ZL 0x0080, R 0x0200, ZR 0x0004
         const bool classic = p.ext == 2;
         if ((p.core & 0x0800) || (classic && (p.exp & 0x0001)) || p.ly > 0.6f)
             b |= PICKER_BTN_UP;
@@ -104,6 +124,10 @@ u32 read_buttons()
             b |= PICKER_BTN_DOWN;
         if ((p.core & 0x0008) || (classic && (p.exp & 0x0010)))
             b |= PICKER_BTN_ACCEPT;
+        if (classic && (p.exp & 0x8000))
+            b |= in_opts ? PICKER_BTN_ACCEPT : (!in_help ? PICKER_BTN_GAME_CFG : 0);
+        if (classic && (p.exp & 0x0002) && in_opts)
+            b |= PICKER_BTN_PREV;
         if ((p.core & 0x0002) || (classic && (p.exp & 0x0020)))
             b |= PICKER_BTN_HELP;
         if ((p.core & 0x0001) || (classic && (p.exp & 0x0008)))
@@ -361,6 +385,27 @@ int options_count();
 const char *option_label(int i);
 const char *option_help(int i);
 
+const char *option_category(int i)
+{
+    if (i == 0 || (i >= 4 && i <= 8) || i == 13 || i == 14)
+        return "PERFORMANCE";
+    if (i == 2 || i == 11 || i == 12)
+        return "VIDEO & DISPLAY";
+    if (i == 3 || i == 9 || i == 10)
+        return "AUDIO & DISC";
+    return "CONTROLS & VMU";
+}
+
+void draw_action_btn(u32 *px, u32 x, u32 y, u32 w, u32 h, const char *label, bool primary)
+{
+    fill_rect(px, x, y, w, h, primary ? ACCENT_ORANGE : CARD_ALT);
+    draw_border(px, x, y, w, h, 1, primary ? HILITE : CARD_BORDER);
+    const u32 tw = text_width(label);
+    const u32 tx = x + (w > tw ? (w - tw) / 2 : 6);
+    const u32 ty = y + (h > FONT_LINE ? (h - FONT_LINE) / 2 : 2);
+    text_px(px, tx, ty, x + w - 4, label, HILITE);
+}
+
 void draw_header_status(u32 *px)
 {
     fill_rect(px, 0, 0, W, 56, BG_BAR);
@@ -421,9 +466,18 @@ void draw(u32 *px)
         fill_rect(px, card_x, card_y, card_w, card_h, CARD_BG);
         draw_border(px, card_x, card_y, card_w, card_h, 1, CARD_BORDER);
 
+        // Top category sub-bar inside options card
+        fill_rect(px, card_x + 1, card_y + 1, card_w - 2, 38, CARD_ALT);
+        fill_rect(px, card_x + 1, card_y + 39, card_w - 2, 1, CARD_BORDER);
+        text_px(px, card_x + 16, card_y + 6, card_x + 360, "Global Options", HILITE);
+        const char *cat = option_category(v.opt_sel);
+        const u32 cw = text_width(cat) + 20;
+        draw_badge(px, card_x + card_w - cw - 14, card_y + 5, cat, BADGE_BG, ACCENT_BLUE);
+
         const int n = options_count();
+        const u32 list_y = card_y + 44, list_h = card_h - 52;
         const u32 row_h = FONT_LINE + 8;
-        const int max_vis = (int)((card_h - 16) / row_h);
+        const int max_vis = (int)(list_h / row_h);
         int top = v.opt_sel - max_vis / 2;
         if (top > n - max_vis) top = n - max_vis;
         if (top < 0) top = 0;
@@ -432,7 +486,7 @@ void draw(u32 *px)
         for (int k = 0; k < vis; k++)
         {
             const int i = top + k;
-            const u32 ry = card_y + 8 + (u32)k * row_h;
+            const u32 ry = list_y + (u32)k * row_h;
             const bool is_sel = (i == v.opt_sel);
             if (is_sel)
             {
@@ -444,7 +498,7 @@ void draw(u32 *px)
             const u32 vw = text_width(val);
             text_px(px, card_x + card_w - 30 - vw, ry + 3, card_x + card_w - 24, val, is_sel ? ACCENT_ORANGE : DIM);
         }
-        draw_scrollbar(px, card_x + card_w - 12, card_y + 8, card_h - 16, top, vis, n);
+        draw_scrollbar(px, card_x + card_w - 12, list_y, list_h, top, vis, n);
 
         // Help card below options
         const u32 hy = card_y + card_h + 12, hh = (H - 58) - hy;
@@ -455,7 +509,7 @@ void draw(u32 *px)
 
         char cnt[24];
         snprintf(cnt, sizeof(cnt), "%d / %d", v.opt_sel + 1, n);
-        draw_footer(px, "A / Left-Right: Change   L/R: Jump   B / X: Back to Games", cnt);
+        draw_footer(px, "A / Left-Right: Change   Y: Reset Defaults   B / X: Back", cnt);
     }
     else if (v.help)
     {
@@ -525,17 +579,17 @@ void draw(u32 *px)
             refresh_meta(v.sel, sel_e);
 
             // Top art banner placeholder (ready for Phase 3 Box Art covers)
-            const u32 art_x = rx + 14, art_y = ry + 14, art_w = rw - 28, art_h = 136;
+            const u32 art_x = rx + 14, art_y = ry + 14, art_w = rw - 28, art_h = 112;
             fill_rect(px, art_x, art_y, art_w, art_h, CARD_ALT);
             draw_border(px, art_x, art_y, art_w, art_h, 1, CARD_BORDER);
             fill_rect(px, art_x, art_y + art_h - 4, art_w, 4, s_meta.wince ? WARN_COL : ACCENT_ORANGE);
             const char *hero = s_meta.is_bios ? "SEGA DREAMCAST" : s_meta.ext.c_str();
             const u32 hw = text_width(hero);
-            text_px(px, art_x + (art_w > hw ? (art_w - hw) / 2 : 8), art_y + 44, art_x + art_w - 8, hero, HILITE);
+            text_px(px, art_x + (art_w > hw ? (art_w - hw) / 2 : 8), art_y + 32, art_x + art_w - 8, hero, HILITE);
             const char *sub_hero = s_meta.is_bios ? "System BIOS & VMU" :
                                    (s_meta.multidisc ? "Multi-Disc Set" : "Dreamcast Disc Image");
             const u32 shw = text_width(sub_hero);
-            text_px(px, art_x + (art_w > shw ? (art_w - shw) / 2 : 8), art_y + 82, art_x + art_w - 8, sub_hero, DIM);
+            text_px(px, art_x + (art_w > shw ? (art_w - shw) / 2 : 8), art_y + 66, art_x + art_w - 8, sub_hero, DIM);
 
             // Full wrapped title
             u32 cy = art_y + art_h + 14;
@@ -576,8 +630,8 @@ void draw(u32 *px)
                 }
             }
 
-            // Active quick profile summary pinned near bottom of right card
-            const u32 sum_y = ry + rh - 148;
+            // Active quick profile summary pinned above action buttons
+            const u32 sum_y = ry + rh - 176;
             fill_rect(px, rx + 14, sum_y, rw - 28, 1, CARD_BORDER);
             char cfg1[64], cfg2[64];
             snprintf(cfg1, sizeof(cfg1), "3D: %s  |  %s", picker_core_option_value(2),
@@ -585,18 +639,28 @@ void draw(u32 *px)
             snprintf(cfg2, sizeof(cfg2), "Disc: %s  |  2P: %s",
                      picker_core_option(10) == 2 ? "Instant" : (picker_core_option(10) == 1 ? "Real" : "4x"),
                      picker_core_option(16) == 1 ? "On" : "Off");
-            text_px(px, rx + 16, sum_y + 10, rx + rw - 16, cfg1, DIM);
-            text_px(px, rx + 16, sum_y + 10 + FONT_LINE, rx + rw - 16, cfg2, DIM);
+            text_px(px, rx + 16, sum_y + 8, rx + rw - 16, cfg1, DIM);
+            text_px(px, rx + 16, sum_y + 8 + FONT_LINE, rx + rw - 16, cfg2, DIM);
 
-            // BIOS status badge at bottom
-            const u32 bios_y = ry + rh - 48;
-            draw_badge(px, rx + 16, bios_y, s_bios_ok ? "BIOS: Ready" : "BIOS: Missing!",
+            // BIOS status badge
+            const u32 bios_y = ry + rh - 94;
+            draw_badge(px, rx + 14, bios_y, s_bios_ok ? "BIOS: Ready" : "BIOS: Missing!",
                        s_bios_ok ? OK_BG : WARN_BG, s_bios_ok ? OK_COL : WARN_COL);
+
+            // Touchable action buttons at the bottom of the right card
+            const u32 btn_y = ry + rh - 52, btn_h = 38;
+            if (s_meta.is_bios)
+                draw_action_btn(px, rx + 14, btn_y, rw - 28, btn_h, "Open BIOS (A)", true);
+            else
+            {
+                draw_action_btn(px, rx + 14, btn_y, 134, btn_h, "Play (A)", true);
+                draw_action_btn(px, rx + 156, btn_y, rw - 170, btn_h, "Per-Game (>)", false);
+            }
         }
 
         char count[24];
         snprintf(count, sizeof(count), "%d / %d", v.sel + 1, v.count);
-        draw_footer(px, "A: Play   X: Options   Y: Help   L/R: Page   Hold +/-: Quit", count);
+        draw_footer(px, "A: Play   Right: Per-Game   X: Options   Y: Help   L/R: Page", count);
     }
     wiiu_gx2_show_ui(px, W, H);
 }
@@ -740,6 +804,31 @@ void wiiu_menu_draw(u32 *px, const char *title, const char *const *rows, int n, 
 
 void wiiu_menu_size(u32 *w, u32 *h) { *w = W; *h = H; }
 
+// hit-tests a GamePad touch (in 960x720 UI coords) against wiiu_menu_draw's rows; -1 if none
+int wiiu_menu_hit_row(int ui_x, int ui_y, int n, int sel)
+{
+    if (n <= 0)
+        return -1;
+    const int mx = 96, my = 44, mw = (int)W - 192, mh = (int)H - 88;
+    const int list_y = my + 64;
+    const int help_h = 112;
+    const int list_h = mh - 64 - help_h - 12;
+    const int row_h = (int)FONT_LINE + 6;
+    if (ui_x < mx + 10 || ui_x > mx + mw - 18 || ui_y < list_y || ui_y >= list_y + list_h)
+        return -1;
+    const int max_vis = (list_h / row_h) > 1 ? (list_h / row_h) : 1;
+    int top = 0;
+    if (n > max_vis)
+    {
+        top = sel - max_vis / 2;
+        if (top > n - max_vis) top = n - max_vis;
+        if (top < 0) top = 0;
+    }
+    const int vis = n < max_vis ? n : max_vis;
+    const int k = (ui_y - list_y) / row_h;
+    return (k >= 0 && k < vis) ? (top + k) : -1;
+}
+
 // a small label in the top left over the running game (fast-forward): dark toast with orange accent
 void wiiu_label_draw(u32 *px, const char *s)
 {
@@ -857,6 +946,10 @@ int wiiu_option_values(int i) { return options[i].n_values; }
 const char *wiiu_option_value_name(int i, int v) { return options[i].values[v]; }
 int wiiu_option_value(int i) { return picker_core_option(i); }
 bool wiiu_option_transient(int i) { return options[i].transient != 0; }
+bool wiiu_option_per_game(int i)
+{
+    return i == 0 || i == 2 || i == 3 || (i >= 11 && i <= 14) || i == 16;
+}
 // the value index of `value` for option i, -1 if it isn't one of its values
 static int option_index(int i, const char *value)
 {
@@ -934,23 +1027,30 @@ bool wiiu_settings_set(const std::string &path, const char *key, const char *val
 // config.txt (all games): through picker_core's own file, so the picker shows the same values
 std::string wiiu_config_path() { return settings_home + "config.txt"; }
 
-void wiiu_picker_options(const char *home, bool *fastmem, bool *lightgun, int *render_width, bool *keep_pitch)
+static void apply_game_overrides(bool log)
 {
-    setup(home);
-    settings_home = home;
-    // the game's own settings, over config.txt's
-    for (int i = 0; i < WIIU_GAME_OPTIONS && selectedFilePath[0]; i++)
+    if (!selectedFilePath[0])
+        return;
+    const std::string gpath = wiiu_game_settings_path(selectedFilePath);
+    for (int i = 0; i < options_count(); i++)
     {
-        if (options[i].transient)
-            continue;   // Force gun on: this run only, not a game setting
-        const std::string v = wiiu_settings_get(wiiu_game_settings_path(selectedFilePath), options[i].key);
+        if (!wiiu_option_per_game(i) || options[i].transient)
+            continue;
+        const std::string v = wiiu_settings_get(gpath, options[i].key);
         const int idx = v.empty() ? -1 : option_index(i, v.c_str());
         if (idx >= 0)
         {
             picker_core_set_option(i, idx);
-            printf("[settings] %s: %s=%s\n", wiiu_game_name(selectedFilePath).c_str(), options[i].key, v.c_str());
+            if (log)
+                printf("[settings] %s: %s=%s\n", wiiu_game_name(selectedFilePath).c_str(), options[i].key, v.c_str());
         }
     }
+}
+
+void wiiu_picker_options(const char *home, bool *fastmem, bool *lightgun, int *render_width, bool *keep_pitch)
+{
+    setup(home);
+    apply_game_overrides(true);
     *fastmem = picker_core_option(0) == 0;    // on_off: index 0 is "on"
     *lightgun = picker_core_option(1) == 1;   // off_on: index 1 is "on"
     *render_width = picker_core_option(2) == 1 ? 640 : 960;
@@ -961,6 +1061,7 @@ void wiiu_picker_options(const char *home, bool *fastmem, bool *lightgun, int *r
 void wiiu_picker_extra_options(const char *home, int *ratio, int *cable, int *frameskip, int *render_delay)
 {
     setup(home);
+    apply_game_overrides(false);
     *ratio = picker_core_option(11);          // 0: 4:3, 1: 16:9
     const int c = picker_core_option(12);     // 0: VGA(2), 1: Composite(0), 2: RGB(1)
     *cable = (c == 0) ? 2 : (c == 1) ? 0 : 1;
@@ -1103,6 +1204,143 @@ static bool wince_warning(std::vector<u32> &px)
     return false;
 }
 
+static bool reset_defaults_modal(std::vector<u32> &px)
+{
+    const char *const rows[] = { "Cancel", "Reset all options to defaults" };
+    const char *help = "Restores all global options to factory defaults. Your games, VMU saves, and Save States are NOT touched.";
+    int sel = 0, drawn = -1;
+    u32 held = ~0u;
+    s_touch_was = true;
+    s_tap.tapped = false;
+    while (wiiu_app_running())
+    {
+        const u32 b = read_buttons(), pressed = b & ~held;
+        held = b;
+        if (s_tap.tapped)
+        {
+            s_tap.tapped = false;
+            const int hit = wiiu_menu_hit_row(s_tap.x, s_tap.y, 2, sel);
+            if (hit >= 0)
+            {
+                if (hit == sel) return sel == 1;
+                sel = hit;
+            }
+        }
+        if (pressed & (PICKER_BTN_UP | PICKER_BTN_DOWN))
+            sel ^= 1;
+        if (pressed & PICKER_BTN_BACK)
+            return false;
+        if (pressed & PICKER_BTN_ACCEPT)
+            return sel == 1;
+        if (sel != drawn)
+        {
+            wiiu_menu_draw(px.data(), "Reset to factory defaults?", rows, 2, sel, help);
+            for (u32 i = 0; i < W * H; i++)
+                px[i] |= 0xFF;
+            wiiu_gx2_show_ui(px.data(), W, H);
+            drawn = sel;
+        }
+        wiiu_gx2_frame();
+    }
+    return false;
+}
+
+static void game_settings_modal(std::vector<u32> &px, const picker_entry *e)
+{
+    if (!e || !e->path || !e->path[0])
+        return;
+    const std::string gpath = wiiu_game_settings_path(e->path);
+    const std::string title = "Per-Game: " + wiiu_game_name(e->path);
+    std::vector<int> ids;
+    for (int i = 0; i < options_count(); i++)
+        if (wiiu_option_per_game(i) && !options[i].transient)
+            ids.push_back(i);
+    const int n_opts = (int)ids.size();
+    const int total_rows = n_opts + 1;   // last row: reset this game's overrides
+    int sel = 0, drawn = -1;
+    u32 held = ~0u;
+    s_touch_was = true;
+    s_tap.tapped = false;
+    bool dirty = true;
+
+    while (wiiu_app_running())
+    {
+        const u32 b = read_buttons(), pressed = b & ~held;
+        held = b;
+        int step = 0;
+        if (s_tap.tapped)
+        {
+            s_tap.tapped = false;
+            const int hit = wiiu_menu_hit_row(s_tap.x, s_tap.y, total_rows, sel);
+            if (hit >= 0)
+            {
+                if (hit == sel) step = 1;
+                else { sel = hit; dirty = true; }
+            }
+        }
+        if (pressed & PICKER_BTN_UP)   { sel = (sel + total_rows - 1) % total_rows; dirty = true; }
+        if (pressed & PICKER_BTN_DOWN) { sel = (sel + 1) % total_rows; dirty = true; }
+        if (pressed & PICKER_BTN_BACK)
+            return;
+        if (pressed & (PICKER_BTN_ACCEPT | PICKER_BTN_GAME_CFG))
+            step = 1;
+        else if (pressed & PICKER_BTN_PREV)
+            step = -1;
+
+        if (step != 0)
+        {
+            if (sel == n_opts)
+            {
+                remove(gpath.c_str());
+                dirty = true;
+            }
+            else
+            {
+                const int id = ids[sel];
+                const std::string cur = wiiu_settings_get(gpath, options[id].key);
+                const int nv = options[id].n_values;
+                int idx = -1;
+                for (int v = 0; v < nv; v++)
+                    if (cur == options[id].values[v])
+                        idx = v;
+                // Cycle: -1 ("as all games") <-> 0 .. nv-1
+                const int total_states = nv + 1;
+                const int pos = (idx + 1 + step + total_states) % total_states;
+                const char *next = (pos == 0) ? "" : options[id].values[pos - 1];
+                wiiu_settings_set(gpath, options[id].key, next);
+                dirty = true;
+            }
+        }
+
+        if (dirty || sel != drawn)
+        {
+            std::vector<std::string> lines(total_rows);
+            std::vector<const char *> rows(total_rows);
+            for (int k = 0; k < n_opts; k++)
+            {
+                const int id = ids[k];
+                const std::string v = wiiu_settings_get(gpath, options[id].key);
+                lines[k] = std::string(options[id].label) + ":  " +
+                           (v.empty() ? (std::string("global (") + picker_core_option_value(id) + ")") : v);
+                rows[k] = lines[k].c_str();
+            }
+            lines[n_opts] = "Clear per-game overrides (use global settings)";
+            rows[n_opts] = lines[n_opts].c_str();
+
+            const char *help = (sel < n_opts)
+                ? options[ids[sel]].help
+                : "Deletes this game's custom file so it uses your Global Options again.";
+            wiiu_menu_draw(px.data(), title.c_str(), rows.data(), total_rows, sel, help);
+            for (u32 i = 0; i < W * H; i++)
+                px[i] |= 0xFF;
+            wiiu_gx2_show_ui(px.data(), W, H);
+            drawn = sel;
+            dirty = false;
+        }
+        wiiu_gx2_frame();
+    }
+}
+
 bool wiiu_pick_game(const char *home, char *path, size_t size)
 {
     setup(home);
@@ -1132,15 +1370,117 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
     u32 prev_btns = ~0u;
     int last_min = -1;
     bool first = true;
+    s_touch_was = true;
+    s_tap.tapped = false;
     while (wiiu_app_running())
     {
-        const u32 btns = read_buttons();
-        const u32 pressed = btns & ~prev_btns;
+        u32 btns = read_buttons();
+        u32 pressed = btns & ~prev_btns;
         prev_btns = btns;
-        if (picker_core_view()->options && (pressed & PICKER_BTN_ACCEPT))
+
+        // GamePad touch interaction
+        if (s_tap.tapped)
+        {
+            const TouchTap tap = s_tap;
+            s_tap.tapped = false;
+            const picker_view &cur = *picker_core_view();
+            if (cur.help)
+            {
+                btns |= PICKER_BTN_HELP;
+                pressed |= PICKER_BTN_HELP;
+            }
+            else if (cur.options)
+            {
+                const int list_y = 68 + 44, list_h = 468 - 52, row_h = (int)FONT_LINE + 8;
+                const int n = options_count();
+                const int max_vis = list_h / row_h;
+                int top = cur.opt_sel - max_vis / 2;
+                if (top > n - max_vis) top = n - max_vis;
+                if (top < 0) top = 0;
+                const int vis = (n < max_vis) ? n : max_vis;
+                if (tap.x >= (int)MARGIN && tap.x < (int)(W - MARGIN) && tap.y >= list_y && tap.y < list_y + vis * row_h)
+                {
+                    const int idx = top + (tap.y - list_y) / row_h;
+                    if (idx == cur.opt_sel) { btns |= PICKER_BTN_ACCEPT; pressed |= PICKER_BTN_ACCEPT; }
+                    else picker_core_set_opt_sel(idx);
+                }
+                else if (tap.y >= (int)(H - 48))
+                {
+                    if (tap.x >= 260 && tap.x < 520) { btns |= PICKER_BTN_HELP; pressed |= PICKER_BTN_HELP; }
+                    else if (tap.x >= 520) { btns |= PICKER_BTN_BACK; pressed |= PICKER_BTN_BACK; }
+                }
+            }
+            else
+            {
+                const int lx = (int)MARGIN, ly = 68, lw = 556, rx = lx + lw + 16, rw = (int)W - (int)MARGIN - rx;
+                const int row_h = (int)FONT_LINE + 10;
+                if (tap.x >= lx && tap.x < lx + lw && tap.y >= ly + 8 && tap.y < ly + 8 + cur.visible * row_h)
+                {
+                    const int idx = cur.top + (tap.y - (ly + 8)) / row_h;
+                    if (idx >= 0 && idx < cur.count)
+                    {
+                        if (idx == cur.sel) { btns |= PICKER_BTN_ACCEPT; pressed |= PICKER_BTN_ACCEPT; }
+                        else picker_core_set_sel(idx);
+                    }
+                }
+                else if (tap.x >= rx + 14 && tap.x < rx + rw - 14 && tap.y >= ly + 584 - 52 && tap.y < ly + 584 - 14)
+                {
+                    const picker_entry *se = picker_core_selected();
+                    if (!se || !se->path[0] || tap.x < rx + 152)
+                    {
+                        btns |= PICKER_BTN_ACCEPT;
+                        pressed |= PICKER_BTN_ACCEPT;
+                    }
+                    else
+                    {
+                        btns |= PICKER_BTN_GAME_CFG;
+                        pressed |= PICKER_BTN_GAME_CFG;
+                    }
+                }
+                else if (tap.y >= (int)(H - 48))
+                {
+                    if (tap.x >= 320 && tap.x < 500) { btns |= PICKER_BTN_OPTIONS; pressed |= PICKER_BTN_OPTIONS; }
+                    else if (tap.x >= 500 && tap.x < 640) { btns |= PICKER_BTN_HELP; pressed |= PICKER_BTN_HELP; }
+                }
+            }
+        }
+
+        // Y inside Options -> Reset all options to defaults
+        if (picker_core_view()->options && (pressed & PICKER_BTN_HELP))
+        {
+            if (reset_defaults_modal(px))
+            {
+                draw_loading_popup(px.data());
+                wiiu_gx2_frame();
+                picker_core_reset_options();
+            }
+            prev_btns = ~0u;
+            s_touch_was = true;
+            s_tap.tapped = false;
+            first = true;
+            continue;
+        }
+
+        // Right (or Per-Game button) in Game List -> Per-Game Settings modal
+        if (!picker_core_view()->options && !picker_core_view()->help && (pressed & PICKER_BTN_GAME_CFG))
+        {
+            const picker_entry *e = picker_core_selected();
+            if (e && e->path && e->path[0])
+            {
+                game_settings_modal(px, e);
+                s_meta.sel = -1;   // refresh CUSTOM badge
+                prev_btns = ~0u;
+                s_touch_was = true;
+                s_tap.tapped = false;
+                first = true;
+                continue;
+            }
+        }
+
+        if (picker_core_view()->options && (pressed & (PICKER_BTN_ACCEPT | PICKER_BTN_PREV)))
         {
             draw_loading_popup(px.data());
-            wiiu_gx2_frame();   // presenta "Loading..." antes de escribir config.txt en la SD
+            wiiu_gx2_frame();   // presenta "Saving settings..." antes de escribir config.txt en la SD
             first = true;       // redibuja el menú actualizado apenas termina de guardar
         }
         const int ev = picker_core_input(btns, (unsigned)OSTicksToMilliseconds(OSGetSystemTime()));
@@ -1156,6 +1496,8 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
                 if (!start)
                 {
                     prev_btns = ~0u;   // the A or B that left the warning counts once released
+                    s_touch_was = true;
+                    s_tap.tapped = false;
                     first = true;      // the list again
                     continue;
                 }

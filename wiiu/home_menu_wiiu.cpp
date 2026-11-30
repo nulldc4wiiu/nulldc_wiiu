@@ -53,6 +53,7 @@ bool wiiu_state_can_undo();
 const char *wiiu_state_status();
 void wiiu_menu_draw(uint32_t *px, const char *title, const char *const *rows, int n, int sel, const char *help);   // picker_wiiu.cpp
 void wiiu_menu_size(uint32_t *w, uint32_t *h);
+int wiiu_menu_hit_row(int ui_x, int ui_y, int n, int sel);
 void wiiu_gx2_show_menu(const uint32_t *px, uint32_t w, uint32_t h);               // present_gx2.cpp
 void wiiu_gx2_hide_ui();
 void wiiu_gx2_frame();
@@ -67,6 +68,7 @@ const char *wiiu_option_label(int i);
 const char *wiiu_option_help(int i);
 int wiiu_option_values(int i);
 bool wiiu_option_transient(int i);   // this run only (Force gun on): the game list's options page, not these pages
+bool wiiu_option_per_game(int i);
 const char *wiiu_option_value_name(int i, int v);
 int wiiu_option_value(int i);
 std::string wiiu_game_name(const char *path);
@@ -97,6 +99,8 @@ static OSTime test_t0;
 // menu buttons, from every controller
 enum { MB_UP = 1, MB_DOWN = 2, MB_ACCEPT = 4, MB_BACK = 8, MB_HOME = 16 };
 static uint32_t vpad_last, kpad_last[4];
+static bool menu_touch_was = false, menu_tap_pending = false;
+static int menu_tap_x = 0, menu_tap_y = 0;
 static uint32_t read_menu_buttons_real();
 static uint32_t read_menu_buttons()
 {
@@ -171,6 +175,17 @@ static uint32_t read_menu_buttons_real()
         if (vs.hold & VPAD_BUTTON_HOME)
             b |= MB_HOME;
         vpad_last = b;
+
+        VPADTouchData tp;
+        VPADGetTPCalibratedPoint(VPAD_CHAN_0, &tp, &vs.tpNormal);
+        const bool down = (tp.touched != 0 && tp.validity == VPAD_VALID);
+        if (down && !menu_touch_was)
+        {
+            menu_tap_pending = true;
+            menu_tap_x = (int)tp.x - 160;   // 960x720 centered in 1280x720 GamePad
+            menu_tap_y = (int)tp.y;
+        }
+        menu_touch_was = down;
     }
     else if (ve != VPAD_READ_NO_SAMPLES)
         vpad_last = 0;   // a real error: nothing held (no sample: keep the last one)
@@ -212,12 +227,25 @@ static uint32_t read_menu_buttons_real()
 template <typename Draw>
 static int run_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, int n, int &sel, Draw draw, bool *home)
 {
+    menu_touch_was = true;
+    menu_tap_pending = false;
     uint32_t held = read_menu_buttons() | MB_HOME | MB_ACCEPT | MB_BACK;   // presses from before count once released
     int drawn = -1;
     while (wiiu_app_running())
     {
         const uint32_t b = read_menu_buttons(), pressed = b & ~held;
         held = b;
+        if (menu_tap_pending)
+        {
+            menu_tap_pending = false;
+            const int hit = wiiu_menu_hit_row(menu_tap_x, menu_tap_y, n, sel);
+            if (hit >= 0)
+            {
+                if (hit == sel)
+                    return sel;
+                sel = hit;
+            }
+        }
         if (pressed & MB_UP)
             sel = (sel + n - 1) % n;
         if (pressed & MB_DOWN)
@@ -249,8 +277,8 @@ static void settings_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, boo
     // the options shown: the ones a game can have (WIIU_GAME_OPTIONS in picker_wiiu.cpp) or all, without the
     // this-run-only ones, which these saved pages couldn't keep
     std::vector<int> ids;
-    for (int i = 0; i < (game ? 4 : wiiu_option_count()); i++)
-        if (!wiiu_option_transient(i))
+    for (int i = 0; i < wiiu_option_count(); i++)
+        if (!wiiu_option_transient(i) && (!game || wiiu_option_per_game(i)))
             ids.push_back(i);
     const int n = (int)ids.size();
     const std::string title = game ? "Settings for " + wiiu_game_name(selectedFilePath) : std::string("Settings for all games");

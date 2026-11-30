@@ -357,6 +357,69 @@ void picker_core_select_name(const char *name)
     }
 }
 
+void picker_core_set_sel(int idx)
+{
+    if (idx < 0 || idx >= g_count)
+        return;
+    g_view.sel = idx;
+    if (g_view.sel < g_view.top)
+        g_view.top = g_view.sel;
+    if (g_view.sel >= g_view.top + g_view.visible)
+        g_view.top = g_view.sel - g_view.visible + 1;
+}
+
+void picker_core_set_opt_sel(int idx)
+{
+    const int n = g_cfg->n_options < MAX_OPTIONS ? g_cfg->n_options : MAX_OPTIONS;
+    if (idx >= 0 && idx < n)
+        g_view.opt_sel = idx;
+}
+
+void picker_core_reset_options(void)
+{
+    static char text[8192];
+    char line[800];
+    size_t n = 0;
+    FILE *f;
+    int i;
+    const int nopt = g_cfg->n_options < MAX_OPTIONS ? g_cfg->n_options : MAX_OPTIONS;
+    for (i = 0; i < nopt; i++)
+        g_opt[i] = g_cfg->options[i].def;
+
+    safefile_recover(g_config_path, ".new");
+    f = fopen(g_config_path, "r");
+    text[0] = 0;
+    if (f) {
+        while (fgets(line, sizeof(line), f) && n + strlen(line) + 64 < sizeof(text)) {
+            int is_opt = 0;
+            for (i = 0; i < nopt; i++) {
+                const size_t klen = strlen(g_cfg->options[i].key);
+                if (!strncmp(line, g_cfg->options[i].key, klen) && line[klen] == '=') {
+                    is_opt = 1;
+                    break;
+                }
+            }
+            if (!is_opt)
+                n += (size_t)snprintf(text + n, sizeof(text) - n, "%s", line);
+        }
+        fclose(f);
+    }
+    {
+        char tmp[sizeof(g_config_path) + 8];
+        int ok;
+        snprintf(tmp, sizeof(tmp), "%s.new", g_config_path);
+        f = fopen(tmp, "w");
+        if (f) {
+            ok = fputs(text, f) >= 0;
+            if (fclose(f) == 0 && ok)
+                safefile_commit(tmp, g_config_path);
+            else
+                remove(tmp);
+        }
+    }
+    g_view.opt_changes++;
+}
+
 int picker_core_input(unsigned b, unsigned ms)
 {
     const unsigned pressed = b & ~g_last;
@@ -376,7 +439,7 @@ int picker_core_input(unsigned b, unsigned ms)
 
     if (g_view.options) {
         const int n = g_cfg->n_options < MAX_OPTIONS ? g_cfg->n_options : MAX_OPTIONS;
-        if (pressed & (PICKER_BTN_BACK | PICKER_BTN_OPTIONS | PICKER_BTN_HELP))
+        if (pressed & (PICKER_BTN_BACK | PICKER_BTN_OPTIONS))
             g_view.options = 0;
         else if (n && (pressed & PICKER_BTN_UP))
             g_view.opt_sel = (g_view.opt_sel + n - 1) % n;
@@ -388,6 +451,12 @@ int picker_core_input(unsigned b, unsigned ms)
         } else if (n && (pressed & PICKER_BTN_PAGE_DOWN)) {
             g_view.opt_sel += 5;
             if (g_view.opt_sel >= n) g_view.opt_sel = n - 1;
+        } else if (n && (pressed & PICKER_BTN_PREV)) {
+            const int i = g_view.opt_sel;
+            const int nv = g_cfg->options[i].n_values;
+            g_opt[i] = (g_opt[i] + nv - 1) % nv;
+            save_option(i);
+            g_view.opt_changes++;
         } else if (n && (pressed & PICKER_BTN_ACCEPT)) {
             const int i = g_view.opt_sel;
             g_opt[i] = (g_opt[i] + 1) % g_cfg->options[i].n_values;
