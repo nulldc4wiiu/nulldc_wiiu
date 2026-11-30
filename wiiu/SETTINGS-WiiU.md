@@ -18,6 +18,12 @@ starts.
 | Reloaded code check (`code_check`) | on, off | catches games that load new code over old (Marvel vs. Capcom 2) (next start) |
 | Sound buffer (`sound_buf`) | 100 ms, 46 ms | fewer gaps, or less delay between picture and sound (next start) |
 | Disc speed (`disc_speed`) | 4x drive, real drive, instant | how fast the emulated drive reads; 4x has no load pauses (next start) |
+| Aspect ratio (`ratio`) | 4:3 original, 16:9 fullscreen | 16:9 stretches the picture to fill the screen |
+| Video cable (`cable`) | VGA (480p 60Hz), Composite, RGB SCART | the cable the game sees; switch from VGA for a game that refuses it |
+| Frameskip (`frameskip`) | 0 (off), 1, 2, auto, auto max | drops renders when behind real time; auto for heavy scenes |
+| Render IRQ timing (`render_delay`) | flycast (auto), on (hw-like), off (instant) | when the render-done interrupt comes; "on" for Marvel vs. Capcom 2 or CvS2 if the frame rate drops |
+| VMU on GamePad (`vmu_screen`) | corner (bottom-left), off, gamepad dedicated | the VMU's screen on the GamePad; dedicated: the VMU and the FPS on the GamePad, the game on the TV |
+| 1st pad as Player 2 (`pad1_p2`) | off, on | on: the GamePad is player 1 and the first external controller player 2 |
 
 `config.txt` also takes `content=<folder>` (where to look for games) and `autoload=<file>` (start that game without
 the picker).
