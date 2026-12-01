@@ -9,9 +9,11 @@ int g_accuracy_int_preset = 0;
 int g_adpcm_loop_preset = 1;
 int g_advanced_alpha_preset = 1;
 int g_aica_ca_clamp_preset = 0;
+int g_aica_dma_read_preset = 1;
 int g_aica_fast_preset = 1;
 int g_aica_lpf_preset = 1;
 int g_aica_race_preset = 1;
+int g_aica_rel_cull_preset = 0;
 int g_aica_sa_fix_preset = 1;
 int g_aniso_preset = 0;
 int g_arm7_batch_preset = 4;
@@ -21,7 +23,7 @@ int g_arm7_speed_preset = 1;
 int g_arm7_str_align_preset = 1;
 int g_async_render_preset = 1;
 int g_audio_block_preset = 0;
-int g_audio_buffers_preset = -1;
+int g_audio_buffers_preset = 0;
 int g_audio_drc_preset = 0;
 int g_audio_stats_preset = 0;
 int g_autosort_preset = 0;
@@ -31,6 +33,7 @@ int g_blend_fps_boost_preset = 0;
 int g_blend_mode_preset = 1;
 int g_cable_preset = 0;
 int g_canvas_width_preset = 640;
+int g_cdda_clock_preset = 0;
 int g_cdda_pause_fix_preset = 1;
 int g_cdda_preset = 1;
 int g_cdda_state_fix_preset = 1;
@@ -43,6 +46,7 @@ int g_debug_message = 0;
 int g_debug_skip_tex = 0;
 int g_debug_skip_tex_saved = 0;
 int g_decal_alpha_preset = 0;
+int g_decal_fix_preset = 1;
 int g_depth_clip_preset = 1;
 int g_dino_crisis_inventory_hack_preset = 0;
 int g_disc_bulk_preset = 0;
@@ -52,13 +56,14 @@ int g_dma_fix_preset = 1;
 int g_dyn_ic_preset = 2;
 int g_dynarec_preset = 1;
 int g_exit_fix_preset = 1;
+int g_far_clamp_preset = 1;
 int g_fastmem_preset = 1;
 int g_fixed_depth_preset = 0;
 int g_flash_broadcast_preset = 1;
 int g_flash_chip_preset = 1;
 int g_flash_save_preset = 1;
 int g_fmv_format_preset = 2;
-int g_fog_index_preset = 1;
+int g_fog_index_preset = 0;
 int g_fog_preset = 0;
 int g_fpu_pin_preset = 1;
 int g_framebuffer_2d = 0;
@@ -73,6 +78,7 @@ int g_h_scaler_preset = 0;
 int g_hokuto_hack_preset = 0;
 int g_hotblocks_preset = 0;
 int g_hud_pass_preset = 0;
+int g_idle_hook_preset = 0;
 int g_idle_kamui_preset = 1;
 int g_idle_shinobi_preset = 1;
 int g_idle_x3_preset = 0;
@@ -102,9 +108,11 @@ int g_legacy_depth_preset = 0;
 int g_list_order_preset = 0;
 int g_lod_bias_preset = 3;
 int g_mipmap_preset = 0;
+int g_mmio64_fix_preset = 1;
 int g_mmucr_fix_preset = 1;
 int g_mute_pcm16_preset = 0;
 int g_offset_color_preset = 0;
+int g_pal_stride_fix_preset = 1;
 int g_pcw_list_preset = 0;
 int g_player_count = 4;
 int g_poly_offset_preset = 0;
@@ -116,10 +124,12 @@ int g_render_delay_preset = 2;
 int g_render_to_texture_preset = 0;
 int g_rgb565_opaque_alpha_preset = 0;
 int g_rtc_host_preset = 1;
+int g_scene_log_preset = 0;
 int g_sched_preset = 0;
 int g_seam_fix_preset = 0;
 int g_sh4_clock_preset = 200;
 int g_show_fps_overlay = 0;
+int g_sound_clock_preset = 0;
 int g_special_layout_preset = 0;
 int g_speed_limiter_preset = 0;
 int g_spg_fix_preset = 1;
@@ -127,16 +137,21 @@ int g_split_screen_preset = 0;
 int g_sprite_color_preset = 1;
 int g_strip_dedup_preset = 0;
 int g_subpass_zclear_preset = 0;
+int g_ta_arena_fix_preset = 1;
+int g_ta_ctx_fix_preset = 1;
 int g_ta_guard_preset = 1;
 int g_tex_alpha_preset = 0;
 int g_tex_clamp_fix_preset = 0;
 int g_tex_wrap_guard_preset = 0;
 int g_texture_cache_preset = 2;
+int g_tlut_fix_preset = 1;
 int g_tmem_cache_preset = 1;
 int g_toc_fix_preset = 1;
 int g_trans_sort_preset = 0;
 int g_trans_zwrite_preset = 1;
 bool g_usb_mounted = false;
+int g_vbl_fb_fix_preset = 1;
+int g_vbl_flip_fix_preset = 1;
 int g_vertex_color_preset = 1;
 int g_vq_cmpr_preset = 0;
 int g_vtx_alpha_preset = 0;
@@ -153,6 +168,7 @@ int get_accuracy_int_preset() { return g_accuracy_int_preset; }
 int get_adpcm_loop_preset() { return g_adpcm_loop_preset; }
 int get_advanced_alpha_preset() { return g_advanced_alpha_preset; }
 int get_aica_ca_clamp_preset() { return g_aica_ca_clamp_preset; }
+int get_aica_dma_read_preset() { return g_aica_dma_read_preset; }
 int get_aica_lpf_preset() { return g_aica_lpf_preset; }
 int get_aica_race_preset() { return g_aica_race_preset; }
 int get_aniso_preset() { return g_aniso_preset; }
@@ -173,6 +189,7 @@ int get_blend_fps_boost_preset() { return g_blend_fps_boost_preset; }
 int get_blend_mode_preset() { return g_blend_mode_preset; }
 int get_cable_preset() { return g_cable_preset; }
 int get_canvas_width_preset() { return g_canvas_width_preset; }
+int get_cdda_clock_preset() { return g_cdda_clock_preset; }
 int get_cdda_pause_fix_preset() { return g_cdda_pause_fix_preset; }
 int get_cdda_preset() { return g_cdda_preset; }
 int get_cdda_state_fix_preset() { return g_cdda_state_fix_preset; }
@@ -184,6 +201,7 @@ int get_debug_loop() { return g_debug_loop; }
 int get_debug_message() { return g_debug_message; }
 int get_debug_skip_tex() { return g_debug_skip_tex; }
 int get_decal_alpha_preset() { return g_decal_alpha_preset; }
+int get_decal_fix_preset() { return g_decal_fix_preset; }
 int get_depth_clip_preset() { return g_depth_clip_preset; }
 int get_dino_crisis_inventory_hack_preset() { return g_dino_crisis_inventory_hack_preset; }
 int get_disc_bulk_preset() { return g_disc_bulk_preset; }
@@ -193,6 +211,7 @@ int get_dma_fix_preset() { return g_dma_fix_preset; }
 int get_dyn_ic_preset() { return g_dyn_ic_preset; }
 int get_dynarec_preset() { return g_dynarec_preset; }
 int get_exit_fix_preset() { return g_exit_fix_preset; }
+int get_far_clamp_preset() { return g_far_clamp_preset; }
 int get_fastmem_preset() { return g_fastmem_preset; }
 int get_fixed_depth_preset() { return g_fixed_depth_preset; }
 int get_flash_broadcast_preset() { return g_flash_broadcast_preset; }
@@ -214,6 +233,7 @@ int get_h_scaler_preset() { return g_h_scaler_preset; }
 int get_hokuto_hack_preset() { return g_hokuto_hack_preset; }
 int get_hotblocks_preset() { return g_hotblocks_preset; }
 int get_hud_pass_preset() { return g_hud_pass_preset; }
+int get_idle_hook_preset() { return g_idle_hook_preset; }
 int get_idle_kamui_preset() { return g_idle_kamui_preset; }
 int get_idle_shinobi_preset() { return g_idle_shinobi_preset; }
 int get_idle_x3_preset() { return g_idle_x3_preset; }
@@ -241,9 +261,11 @@ int get_legacy_depth_preset() { return g_legacy_depth_preset; }
 int get_list_order_preset() { return g_list_order_preset; }
 int get_lod_bias_preset() { return g_lod_bias_preset; }
 int get_mipmap_preset() { return g_mipmap_preset; }
+int get_mmio64_fix_preset() { return g_mmio64_fix_preset; }
 int get_mmucr_fix_preset() { return g_mmucr_fix_preset; }
 int get_mute_pcm16_preset() { return g_mute_pcm16_preset; }
 int get_offset_color_preset() { return g_offset_color_preset; }
+int get_pal_stride_fix_preset() { return g_pal_stride_fix_preset; }
 int get_pcw_list_preset() { return g_pcw_list_preset; }
 int get_player_count() { return g_player_count; }
 int get_poly_offset_preset() { return g_poly_offset_preset; }
@@ -255,10 +277,12 @@ int get_render_delay_preset() { return g_render_delay_preset; }
 int get_render_to_texture_preset() { return g_render_to_texture_preset; }
 int get_rgb565_opaque_alpha_preset() { return g_rgb565_opaque_alpha_preset; }
 int get_rtc_host_preset() { return g_rtc_host_preset; }
+int get_scene_log_preset() { return g_scene_log_preset; }
 int get_sched_preset() { return g_sched_preset; }
 int get_seam_fix_preset() { return g_seam_fix_preset; }
 int get_sh4_clock_preset() { return g_sh4_clock_preset; }
 int get_show_fps_overlay() { return g_show_fps_overlay; }
+int get_sound_clock_preset() { return g_sound_clock_preset; }
 int get_special_layout_preset() { return g_special_layout_preset; }
 int get_speed_limiter_preset() { return g_speed_limiter_preset; }
 int get_spg_fix_preset() { return g_spg_fix_preset; }
@@ -266,15 +290,20 @@ int get_split_screen_preset() { return g_split_screen_preset; }
 int get_sprite_color_preset() { return g_sprite_color_preset; }
 int get_strip_dedup_preset() { return g_strip_dedup_preset; }
 int get_subpass_zclear_preset() { return g_subpass_zclear_preset; }
+int get_ta_arena_fix_preset() { return g_ta_arena_fix_preset; }
+int get_ta_ctx_fix_preset() { return g_ta_ctx_fix_preset; }
 int get_ta_guard_preset() { return g_ta_guard_preset; }
 int get_tex_alpha_preset() { return g_tex_alpha_preset; }
 int get_tex_clamp_fix_preset() { return g_tex_clamp_fix_preset; }
 int get_tex_wrap_guard_preset() { return g_tex_wrap_guard_preset; }
 int get_texture_cache_preset() { return g_texture_cache_preset; }
+int get_tlut_fix_preset() { return g_tlut_fix_preset; }
 int get_tmem_cache_preset() { return g_tmem_cache_preset; }
 int get_toc_fix_preset() { return g_toc_fix_preset; }
 int get_trans_sort_preset() { return g_trans_sort_preset; }
 int get_trans_zwrite_preset() { return g_trans_zwrite_preset; }
+int get_vbl_fb_fix_preset() { return g_vbl_fb_fix_preset; }
+int get_vbl_flip_fix_preset() { return g_vbl_flip_fix_preset; }
 int get_vertex_color_preset() { return g_vertex_color_preset; }
 int get_vq_cmpr_preset() { return g_vq_cmpr_preset; }
 int get_vtx_alpha_preset() { return g_vtx_alpha_preset; }
@@ -294,9 +323,11 @@ extern const wiiu_preset wiiu_presets[] = {
     { "g_adpcm_loop_preset", &g_adpcm_loop_preset },
     { "g_advanced_alpha_preset", &g_advanced_alpha_preset },
     { "g_aica_ca_clamp_preset", &g_aica_ca_clamp_preset },
+    { "g_aica_dma_read_preset", &g_aica_dma_read_preset },
     { "g_aica_fast_preset", &g_aica_fast_preset },
     { "g_aica_lpf_preset", &g_aica_lpf_preset },
     { "g_aica_race_preset", &g_aica_race_preset },
+    { "g_aica_rel_cull_preset", &g_aica_rel_cull_preset },
     { "g_aica_sa_fix_preset", &g_aica_sa_fix_preset },
     { "g_aniso_preset", &g_aniso_preset },
     { "g_arm7_batch_preset", &g_arm7_batch_preset },
@@ -316,6 +347,7 @@ extern const wiiu_preset wiiu_presets[] = {
     { "g_blend_mode_preset", &g_blend_mode_preset },
     { "g_cable_preset", &g_cable_preset },
     { "g_canvas_width_preset", &g_canvas_width_preset },
+    { "g_cdda_clock_preset", &g_cdda_clock_preset },
     { "g_cdda_pause_fix_preset", &g_cdda_pause_fix_preset },
     { "g_cdda_preset", &g_cdda_preset },
     { "g_cdda_state_fix_preset", &g_cdda_state_fix_preset },
@@ -328,6 +360,7 @@ extern const wiiu_preset wiiu_presets[] = {
     { "g_debug_skip_tex", &g_debug_skip_tex },
     { "g_debug_skip_tex_saved", &g_debug_skip_tex_saved },
     { "g_decal_alpha_preset", &g_decal_alpha_preset },
+    { "g_decal_fix_preset", &g_decal_fix_preset },
     { "g_depth_clip_preset", &g_depth_clip_preset },
     { "g_dino_crisis_inventory_hack_preset", &g_dino_crisis_inventory_hack_preset },
     { "g_disc_bulk_preset", &g_disc_bulk_preset },
@@ -337,6 +370,7 @@ extern const wiiu_preset wiiu_presets[] = {
     { "g_dyn_ic_preset", &g_dyn_ic_preset },
     { "g_dynarec_preset", &g_dynarec_preset },
     { "g_exit_fix_preset", &g_exit_fix_preset },
+    { "g_far_clamp_preset", &g_far_clamp_preset },
     { "g_fastmem_preset", &g_fastmem_preset },
     { "g_fixed_depth_preset", &g_fixed_depth_preset },
     { "g_flash_broadcast_preset", &g_flash_broadcast_preset },
@@ -358,6 +392,7 @@ extern const wiiu_preset wiiu_presets[] = {
     { "g_hokuto_hack_preset", &g_hokuto_hack_preset },
     { "g_hotblocks_preset", &g_hotblocks_preset },
     { "g_hud_pass_preset", &g_hud_pass_preset },
+    { "g_idle_hook_preset", &g_idle_hook_preset },
     { "g_idle_kamui_preset", &g_idle_kamui_preset },
     { "g_idle_shinobi_preset", &g_idle_shinobi_preset },
     { "g_idle_x3_preset", &g_idle_x3_preset },
@@ -386,9 +421,11 @@ extern const wiiu_preset wiiu_presets[] = {
     { "g_list_order_preset", &g_list_order_preset },
     { "g_lod_bias_preset", &g_lod_bias_preset },
     { "g_mipmap_preset", &g_mipmap_preset },
+    { "g_mmio64_fix_preset", &g_mmio64_fix_preset },
     { "g_mmucr_fix_preset", &g_mmucr_fix_preset },
     { "g_mute_pcm16_preset", &g_mute_pcm16_preset },
     { "g_offset_color_preset", &g_offset_color_preset },
+    { "g_pal_stride_fix_preset", &g_pal_stride_fix_preset },
     { "g_pcw_list_preset", &g_pcw_list_preset },
     { "g_player_count", &g_player_count },
     { "g_poly_offset_preset", &g_poly_offset_preset },
@@ -400,10 +437,12 @@ extern const wiiu_preset wiiu_presets[] = {
     { "g_render_to_texture_preset", &g_render_to_texture_preset },
     { "g_rgb565_opaque_alpha_preset", &g_rgb565_opaque_alpha_preset },
     { "g_rtc_host_preset", &g_rtc_host_preset },
+    { "g_scene_log_preset", &g_scene_log_preset },
     { "g_sched_preset", &g_sched_preset },
     { "g_seam_fix_preset", &g_seam_fix_preset },
     { "g_sh4_clock_preset", &g_sh4_clock_preset },
     { "g_show_fps_overlay", &g_show_fps_overlay },
+    { "g_sound_clock_preset", &g_sound_clock_preset },
     { "g_special_layout_preset", &g_special_layout_preset },
     { "g_speed_limiter_preset", &g_speed_limiter_preset },
     { "g_spg_fix_preset", &g_spg_fix_preset },
@@ -411,15 +450,20 @@ extern const wiiu_preset wiiu_presets[] = {
     { "g_sprite_color_preset", &g_sprite_color_preset },
     { "g_strip_dedup_preset", &g_strip_dedup_preset },
     { "g_subpass_zclear_preset", &g_subpass_zclear_preset },
+    { "g_ta_arena_fix_preset", &g_ta_arena_fix_preset },
+    { "g_ta_ctx_fix_preset", &g_ta_ctx_fix_preset },
     { "g_ta_guard_preset", &g_ta_guard_preset },
     { "g_tex_alpha_preset", &g_tex_alpha_preset },
     { "g_tex_clamp_fix_preset", &g_tex_clamp_fix_preset },
     { "g_tex_wrap_guard_preset", &g_tex_wrap_guard_preset },
     { "g_texture_cache_preset", &g_texture_cache_preset },
+    { "g_tlut_fix_preset", &g_tlut_fix_preset },
     { "g_tmem_cache_preset", &g_tmem_cache_preset },
     { "g_toc_fix_preset", &g_toc_fix_preset },
     { "g_trans_sort_preset", &g_trans_sort_preset },
     { "g_trans_zwrite_preset", &g_trans_zwrite_preset },
+    { "g_vbl_fb_fix_preset", &g_vbl_fb_fix_preset },
+    { "g_vbl_flip_fix_preset", &g_vbl_flip_fix_preset },
     { "g_vertex_color_preset", &g_vertex_color_preset },
     { "g_vq_cmpr_preset", &g_vq_cmpr_preset },
     { "g_vtx_alpha_preset", &g_vtx_alpha_preset },
