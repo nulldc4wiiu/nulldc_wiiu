@@ -70,7 +70,6 @@ extern "C" int32_t WPAD_ScanPads(void)
     no_wpad = {};
     no_wpad.err = -1;
     for (int c = 0; c < 4; c++)
-    for (int c = 0; c < 4; c++)
     {
         static WiiuPad pad[4];
         wiiu_kpad_read(c, &pad[c]);

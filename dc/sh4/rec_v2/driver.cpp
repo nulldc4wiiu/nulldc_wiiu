@@ -355,8 +355,14 @@ DynarecCodeEntry* rdv_CompileBlock(u32 bpc)
 		if (cache_high_water_mark >= CACHE_WARN_THRESHOLD &&
 		    cache_high_water_mark < CACHE_FLUSH_THRESHOLD)
 		{
-			printf("recSh4: cache %u%% full (warning zone)\n",
-			       (cache_high_water_mark * 100u) / CODE_SIZE);
+			// once per percent, not on every compile (it was ~60,000 lines in a log)
+			static u32 warned_pct;
+			const u32 pct = (cache_high_water_mark * 100u) / CODE_SIZE;
+			if (pct != warned_pct)
+			{
+				warned_pct = pct;
+				printf("recSh4: cache %u%% full (warning zone)\n", pct);
+			}
 		}
 	}
 
