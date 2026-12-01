@@ -7,9 +7,19 @@ instead of in vWii mode.
 
 This project only exists because of nullDC4Wii's effort to resurrect the project.
 
-**Version v0.800-U2** (based on nullDC4Wii alpha 0.800)
+**Version v0.805-U2.4** (based on nullDC4Wii alpha 0.805)
 
 See: AI / Claude Disclosure below
+
+## What's new in v0.805-U2.4
+
+- nullDC4Wii alpha 0.805 merged in
+- `.cue` and `.chd` discs
+- Street Fighter III fights at full speed, Chun-Li's sprites fixed; Dead or Alive 2's fights at 99.6%
+- Split-screen games keep every player's view (MagForce Racing)
+- U2.3.1 (ClaudiWolf2056, Ch0nbo): the new game list, the crash guard, discs with many tracks, safer saves
+- U2.1/U2.2 (ClaudiWolf2056): GamePad VMU display, aspect, video cable (VGA by default), frameskip, 1st pad as
+  Player 2
 
 ## What's new in v0.800-U2
 
@@ -109,7 +119,8 @@ See [BUILDING-WiiU.md](wiiu/BUILDING-WiiU.md).
 - **libchdr** (Romain Tisserand and contributors), with the LZMA SDK, miniz and Zstandard, for `.chd` discs; see
   `THIRD-PARTY-NOTICES.txt`.
 - **Wii U port & optimizations** — perfcrash26, with Claude (see below).
-- **Release, support & testing** — ClaudiWolf2056: owns the release, general support, onboarding and testing.
+- **Release, support & testing** — ClaudiWolf2056: owns the release, general support, onboarding and testing,
+  and the U2.1/U2.2 features (GamePad VMU display, more options, 1st pad as Player 2).
 
 ## Known issues
 

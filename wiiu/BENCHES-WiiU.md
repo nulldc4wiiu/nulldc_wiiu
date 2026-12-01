@@ -5,6 +5,22 @@ Each bench was ~80-90 s of each game's demo or play (100% = Dreamcast speed).
 
 - Known problems per game: [KNOWN-ISSUES-WiiU.md](KNOWN-ISSUES-WiiU.md)
 
+## v0.805-U2.4
+
+Console test runs of 2026-11-29/30 (the U2.4 code with test logging), with the video cable at VGA, the U2.1
+default. Only these games were measured again; the others are as in U2.
+
+| Game | Speed | U2 | Notes |
+|---|---|---|---|
+| Dead or Alive 2 | 100% demo, **99.6% in fights** | 100% demo, 96.0% in fights | 99.2% in fights with `gpu_convert=0` |
+| Street Fighter III: 3rd Strike | 100% in fights | slow in fights | 60 frames a second |
+| Marvel vs. Capcom 2 | 100% | 100% | |
+| Soulcalibur | 100% | 100% | |
+| Crazy Taxi | 100% | 100% | |
+| Jet Grind Radio | 100% | 100% | all 30 frames a second |
+| Metropolis Street Racer | 100% | 100% | |
+| Gunbird 2 | doesn't start at VGA | 100% | refuses the VGA cable (the default since U2.1): set Video cable to Composite or RGB SCART |
+
 ## v0.800-U2
 
 | Game | Speed | U1 | Notes |
