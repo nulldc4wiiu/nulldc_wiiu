@@ -1,6 +1,6 @@
 #include "report_wiiu.h"
 #include "picker/picker_core.h"
-
+#include "version_wiiu.h"
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
@@ -9,8 +9,6 @@
 #include <string.h>
 #include <string>
 
-#define NULLDC_REPORT_URL     "https://nulldc-wiiu-reports.claudiopervilla.workers.dev"
-#define NULLDC_REPORT_VERSION "v0.800-U2.3.1"
 #define NULLDC_REPORT_PATH    "fs:/vol/external01/wiiu/nulldc/crash_report.txt"
 
 namespace
@@ -61,6 +59,28 @@ void wiiu_report_log_push(const char *line)
 {
     if (!line || !*line || !take_ring_lock())
         return;
+    static uint32_t s_spam_count = 0;
+    const bool is_spam = (!strncmp(line, "GetMemPtr: unsupported area", 27) ||
+                          !strncmp(line, "[vmem] Read", 11));
+    if (is_spam)
+    {
+        s_spam_count++;
+        // Guarda solo la 1ra, la 2da y luego un resumen cada 256 repeticiones
+        if (s_spam_count > 2 && (s_spam_count & 255) != 0)
+        {
+            OSUnlockMutex(&s_ring_lock);
+            return;
+        }
+    }
+    else if (s_spam_count > 2)
+    {
+        const unsigned long long ms0 = (unsigned long long)OSTicksToMilliseconds(OSGetSystemTime());
+        snprintf(s_ring[s_ring_head], RING_LEN, "%llu [report] (suppressed %u repeated bad-memory lines)",
+                 ms0, (unsigned)(s_spam_count - 2));
+        s_ring_head = (s_ring_head + 1) % RING_LINES;
+        if (s_ring_count < RING_LINES) s_ring_count++;
+        s_spam_count = 0;
+    }
     const unsigned long long ms = (unsigned long long)OSTicksToMilliseconds(OSGetSystemTime());
     snprintf(s_ring[s_ring_head], RING_LEN, "%llu %.170s", ms, line);
     s_ring_head = (s_ring_head + 1) % RING_LINES;
@@ -89,7 +109,7 @@ bool wiiu_report_save(const char *type, const char *reason, const char *game_nam
              "Reason: %s\n\n"
              "--- Last log lines ---\n",
              type ? type : "SESSION",
-             NULLDC_REPORT_VERSION,
+             NULLDC_WIIU_VERSION,
              (game_name && *game_name) ? game_name : "no disc",
              seconds, avg_fps, avg_vbl, renders, pc,
              rt_w, rt_w * 3 / 4, fastmem, disc_str, cable_str, fskip, rdelay,
@@ -149,12 +169,12 @@ bool wiiu_report_send(char *status_out, size_t status_sz)
     headers = curl_slist_append(headers, "Content-Type: text/plain");
     headers = curl_slist_append(headers, "X-NullDC-App: nulldc4wiiu");
 
-    curl_easy_setopt(curl, CURLOPT_URL, NULLDC_REPORT_URL);
+    curl_easy_setopt(curl, CURLOPT_URL, NULLDC_WORKER_URL);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, s_last_payload.data());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)s_last_payload.size());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "nullDC4WiiU/" NULLDC_REPORT_VERSION);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "nullDC4WiiU/" NULLDC_WIIU_VERSION);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_write_cb);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 6L);
