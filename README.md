@@ -47,6 +47,7 @@ If my releases, console testing, guides, or community support helped you enjoy D
 - **GamePad VMU Display & Live FPS:** Choose between `Off`, `Corner (bottom-left)`, or `GamePad Dedicated` — displaying the live Dreamcast VMU LCD screen, real-time FPS counter, and a touch `[MENU]` badge on the GamePad while playing on the TV.
 - **Light Gun & Rumble:** Automatic light gun support for *The House of the Dead 2*, *Confidential Mission*, and *Death Crimson OX* (Wii Remote IR pointer, GamePad touchscreen gun, or 2-player combinations), plus Puru Puru Pack rumble on GamePad and Pro Controller.
 - **Customizable Controls & Fast-Forward:** Per-controller button remapping with turbo (saved globally or per game) and hold-to-fast-forward (`-`).
+- **More Disc Formats:** `.gdi`, Redump `.cue` + `.bin`, `.chd`, `.cdi`, `.mds` and `.elf`.
 - **Expanded Display & Timing Options:** `4:3` / `16:9` aspect ratio, `VGA` / `Composite` / `RGB SCART` video cable modes, frameskip, render IRQ timing, and automatic session logging in `benchmarks.txt`.
 
 ---
@@ -76,7 +77,7 @@ Downloads are available on the **[Releases](https://github.com/nulldc4wiiu/nulld
 
 1. Download `nulldc.wuhb` from the latest release and place it on your SD card.
 2. Copy your Dreamcast BIOS files (`dc_boot.bin` and `dc_flash.bin`) into the `data/` folder.
-3. Place your games (`.gdi`, `.cdi`, `.mds`, or `.elf`) inside `sd:/wiiu/nulldc/` (at most one subfolder deep).
+3. Place your games (`.gdi`, `.cue` + `.bin`, `.chd`, `.cdi`, `.mds`, or `.elf`) inside `sd:/wiiu/nulldc/` (at most one subfolder deep).
 
 ## Quick Setup & SD Card Folder Structure
 
@@ -119,11 +120,12 @@ sd:/
 
 ### Supported Game Formats & Game Detection
 
-- **Supported formats:** `.gdi`, `.cdi`, `.mds`, and `.elf` (extracted). Compressed archives (`.zip`, `.7z`, `.rar`), `.chd`, and raw `.cue`/`.bin` dumps are **not** supported yet.
+- **Supported formats:** `.gdi`, `.cue` (Redump GD-ROM sets, with their `.bin` files), `.chd` (GD-ROM images), `.cdi`, `.mds`, and `.elf` (extracted). Compressed archives (`.zip`, `.7z`, `.rar`) are **not** supported.
 - **Lowercase extensions:** Rename uppercase extensions like `.GDI` or `.CDI` to lowercase (`.gdi`, `.cdi`).
 - **Folder depth:** The game picker scans up to **2 levels** inside `sd:/wiiu/nulldc/`. Place your game folder directly under `sd:/wiiu/nulldc/`.
 - **`.gdi` files:** All `track*.bin` / `track*.raw` files must sit in the exact same folder as the `.gdi` file, and their filenames must match the entries inside the `.gdi` text file.
-- **Redump `.cue`/`.bin` sets:** Simply renaming `.cue`/`.bin` files to `.gdi` will fail with a "No disc" error. Use a proper Redump-to-GDI converter or a native `.gdi`/`.cdi` dump.
+- **Redump `.cue`/`.bin` sets:** Since `v0.805-U2.4`, pick the `.cue` file directly (keep its `.bin` files beside it, names unchanged). Don't rename `.cue`/`.bin` files to `.gdi`.
+- **`.chd` files:** GD-ROM images made by chdman (from a `.gdi` or `.cue`) work since `v0.805-U2.4`.
 
 ---
 
@@ -228,3 +230,5 @@ GamePad VMU, UI Enhancements, Release Management & Wiki: ClaudiWolf2056
 Community Hardware Testing & Benchmarks: Zeox gamer, sunspot01, A$AP VENUM, David Hernandez
 
 Original Emulator Base: The nullDC and nullDC4Wii teams (with Xale)
+
+`.chd` support: libchdr (Romain Tisserand and contributors), with the LZMA SDK, miniz and Zstandard

@@ -1,0 +1,2 @@
+libchdr  (https://github.com/rtissera/libchdr, commit 47d7941, 2026-10-11): CHD reading for .chd discs.
+Vendored without tests/, contrib/, docs/. Unmodified.
