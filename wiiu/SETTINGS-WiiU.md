@@ -66,4 +66,5 @@ are on by default; each turns off with 0, for testing a game that misbehaves:
 | `conv_dcbz` | 2, 1, 0 | vertex conversion's output lines zeroed rather than read (2: the index list too) |
 | `conv_prio` | number | the conversion helper's thread priority (16: below the sound mixer; 0: as created) |
 | `g_split_screen_preset` | 2, 0 | 2: split-screen passes keep each player's part of the screen; MagForce Racing gets it by itself, 0 turns it off |
+| `gpu_convert` | 1, 0 | the GPU does the vertex screen scaling (U2.4); 0: the CPU does it, as in U2.2 |
 | `g_<preset>` | number | any of nullDC4Wii's presets, e.g. `g_dynarec_preset=0` for the interpreter |

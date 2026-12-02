@@ -239,7 +239,10 @@ static int fastmem = -1;   // wiiu.cfg fastmem=: 0 off, 1 on; -1: the picker's o
 static bool controller_type_set;   // wiiu.cfg set g_controller_type: it wins over the picker's light gun option
 static bool split_set;             // wiiu.cfg set g_split_screen_preset: it wins over the per-game list
 extern "C" int g_split_screen_preset;   // presets_generated.cpp: 2 = multipass (render_gx2.cpp)
+static bool idle_x3_set;           // wiiu.cfg set g_idle_x3_preset: it wins over the per-game list
+extern "C" int g_idle_x3_preset;   // presets_generated.cpp: the JIT's idle-loop rule, x3 instead of x30
 extern int wiiu_rt_width;   // present_gx2.cpp
+extern int wiiu_gpu_convert;   // present_gx2.cpp
 void wiiu_disc_stats();     // disc_cache_wiiu.cpp
 // exp_gx2_core: the emulator parks here, between frames, before the foreground is released, so GX2 can shut down
 // cleanly (with the emulator running flat out, HOME could hang otherwise)
@@ -671,6 +674,8 @@ static void load_wiiu_cfg()
             g_exp_fm_x = atoi(value);
         else if (!strcmp(key, "exp_ps_ftrv"))
             g_exp_ps_ftrv = atoi(value);
+        else if (!strcmp(key, "gpu_convert"))
+            wiiu_gpu_convert = atoi(value);
         else if (!strcmp(key, "sdlog") && atoi(value))
         {
             if (!log_lock_ready)
@@ -698,6 +703,7 @@ static void load_wiiu_cfg()
                 }
             controller_type_set |= !strcmp(key, "g_controller_type");
             split_set |= !strcmp(key, "g_split_screen_preset");
+            idle_x3_set |= !strcmp(key, "g_idle_x3_preset");
             printf("[wiiu] cfg %s=%s%s\n", key, value, found ? "" : " (unknown key, ignored)");
         }
     }
@@ -1073,6 +1079,19 @@ static int app_main()
                     {
                         g_split_screen_preset = 2;
                         printf("[wiiu] %s: split screen multipass\n", g);
+                        break;
+                    }
+            // games whose wait loops the JIT's x30 idle rule over-bills: they run out of emulated time and skip
+            // frames (SF3 56 of 60, Jet Grind Radio 24 of 30); Reicast's x3 keeps them whole. Not for every
+            // game: HotD2 spends ~2.7x the JIT time with x3. The name is the disc file's
+            static const char *const x3_games[] = { "Street Fighter III", "Jet Grind Radio", "Jet Set Radio",
+                                                    "Crazy Taxi (" };
+            if (!idle_x3_set)
+                for (const char *g : x3_games)
+                    if (strcasestr(selectedFilePath, g))
+                    {
+                        g_idle_x3_preset = 1;
+                        printf("[wiiu] %s: idle loops x3\n", g);
                         break;
                     }
         }

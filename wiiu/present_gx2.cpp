@@ -344,6 +344,13 @@ void wiiu_gx2_hide_ui()
 }
 
 static WHBGfxShaderGroup group, geo;
+// gpu_convert (on by default; gpu_convert=0 turns it off): the intake copies the decoded vertices as they are and
+// the geo vertex shader's raw mode (u_screen.x 2) does the screen and depth scaling, instead of convert_vertices on
+// the CPU (the intake core's biggest stage after the TA decode in DOA2's fights). Attributes are interpolated in
+// screen mode (per pixel 1/w)
+static WHBGfxShaderGroup geo_raw;
+static bool geo_raw_ok;
+int wiiu_gpu_convert = 1;   // wiiu.cfg gpu_convert=0: the CPU scales, as in U2.2
 struct GpuVertex { float x, y, z, w; u32 col, spc; float u, v; };
 // four frame slots (vertices, indices, scene): one the GPU draws, up to two ready, one the intake thread fills
 static const int SLOTS = 4;
@@ -607,6 +614,16 @@ bool wiiu_gx2_init()
     WHBGfxInitShaderAttribute(&geo, "a_spc", 0, 20, GX2_ATTRIB_FORMAT_UNORM_8_8_8_8);
     WHBGfxInitShaderAttribute(&geo, "a_uv", 0, 24, GX2_ATTRIB_FORMAT_FLOAT_32_32);
     WHBGfxInitFetchShader(&geo);
+    // gpu_convert: the same shaders fetching the decoded layout (WiiuVertex: screen x, y, 1/w, colours, UV)
+    geo_raw_ok = WHBGfxLoadGFDShaderGroup(&geo_raw, 0, geo_gsh);
+    if (geo_raw_ok)
+    {
+        WHBGfxInitShaderAttribute(&geo_raw, "a_pos", 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32);
+        WHBGfxInitShaderAttribute(&geo_raw, "a_col", 0, 12, GX2_ATTRIB_FORMAT_UNORM_8_8_8_8);
+        WHBGfxInitShaderAttribute(&geo_raw, "a_spc", 0, 16, GX2_ATTRIB_FORMAT_UNORM_8_8_8_8);
+        WHBGfxInitShaderAttribute(&geo_raw, "a_uv", 0, 20, GX2_ATTRIB_FORMAT_FLOAT_32_32);
+        WHBGfxInitFetchShader(&geo_raw);
+    }
     for (u32 i = 0; i < geo.pixelShader->uniformVarCount; i++)
     {
         const GX2UniformVar &u = geo.pixelShader->uniformVars[i];
@@ -1133,7 +1150,8 @@ static void convert_frame(const WiiuFrame *f, GpuVertex *out, u32 *idx, float wi
     lap(0);
     // exp_split_convert (the "graphics core" option): this is the intake core's biggest stage, and each vertex stands
     // alone, so the helper core takes the second half
-    sc->screen[0] = 0.0f;
+    const bool raw = wiiu_gpu_convert && geo_raw_ok;
+    sc->screen[0] = raw ? 2.0f : 0.0f;
     sc->screen[1] = 1.0f / hw;
     sc->screen[2] = 1.0f / hh;
     sc->screen[3] = scale;
@@ -1142,9 +1160,19 @@ static void convert_frame(const WiiuFrame *f, GpuVertex *out, u32 *idx, float wi
     u32 first_half = f->nv;
     const u32 mv_n = f->n_mv_tris * 3;
     sc->mv_base = f->nv;   // modifier volume triangles, then the full-screen quad, after the polygon vertices
+    if (raw)
+    {
+        // gpu_convert: the decoded vertices as they are (the vertex shader scales them), then the volume vertices
+        // with no colour or UV, then the full-screen quad in Dreamcast pixels (1/w 0: the near plane, as -1 below)
+        WiiuVertex *rout = (WiiuVertex *)out;
+        memcpy(rout, f->v, f->nv * sizeof(WiiuVertex));
+        for (u32 i = 0; i < mv_n; i++)
+            rout[sc->mv_base + i] = { f->mv[i].x, f->mv[i].y, f->mv[i].z, 0, 0, 0.0f, 0.0f };
+    }
     // split2: the helper takes the second half of the polygons and all the volume vertices; split by work, so the
     // intake thread's half grows by half the volume vertices (the boxes, copies and index lists come on top of it)
-    const bool split2 = wiiu_exp_conv_split2 && wiiu_exp_split_convert && conv_helper_up && f->nv + mv_n >= 2048;
+    const bool split2 = !raw && wiiu_exp_conv_split2 && wiiu_exp_split_convert && conv_helper_up &&
+                        f->nv + mv_n >= 2048;
     bool helper = false;
     if (split2)
     {
@@ -1155,19 +1183,19 @@ static void convert_frame(const WiiuFrame *f, GpuVertex *out, u32 *idx, float wi
         OSSignalEvent(&conv_go);
         helper = true;
     }
-    else if (wiiu_exp_split_convert && f->nv >= 2048 && conv_helper_up)
+    else if (!raw && wiiu_exp_split_convert && f->nv >= 2048 && conv_helper_up)
     {
         first_half = f->nv / 2 & ~31u;
         conv_job = { f, out, first_half, f->nv, hw, hh, scale, 0, 0 };
         OSSignalEvent(&conv_go);
         helper = true;
     }
-    convert_vertices(f, out, 0, first_half, hw, hh, scale);
+    convert_vertices(f, out, 0, raw ? 0 : first_half, hw, hh, scale);
     lap(1);
     if (helper && !split2)
         OSWaitEvent(&conv_done);
     lap(2);
-    if (!split2)
+    if (!split2 && !raw)
         convert_mv(f, out, sc->mv_base, mv_n, hw, hh, scale);
     sc->quad_base = sc->mv_base + f->n_mv_tris * 3;
     if (wiiu_mv_bbox || wiiu_mv_bbox_check)
@@ -1199,7 +1227,14 @@ static void convert_frame(const WiiuFrame *f, GpuVertex *out, u32 *idx, float wi
     sc->shad_scale = f->fpu_shad_scale;
     static const float corners[4][2] = { { -1, 1 }, { -1, -1 }, { 1, 1 }, { 1, -1 } };
     for (u32 i = 0; i < 4; i++)
-        out[sc->quad_base + i] = { corners[i][0], corners[i][1], -1.0f, 1.0f, 255u - (sc->shad_scale & 0xFF), 0, 0.0f, 0.0f };
+    {
+        if (raw)
+            ((WiiuVertex *)out)[sc->quad_base + i] = { (corners[i][0] + 1.0f) * hw, (1.0f - corners[i][1]) * hh, 0.0f,
+                                                       255u - (sc->shad_scale & 0xFF), 0, 0.0f, 0.0f };
+        else
+            out[sc->quad_base + i] = { corners[i][0], corners[i][1], -1.0f, 1.0f, 255u - (sc->shad_scale & 0xFF), 0,
+                                       0.0f, 0.0f };
+    }
     sc->modvol_count = f->n_mp;
     memcpy(sc->modvols, f->mp, f->n_mp * sizeof(WiiuModVol));
     sc->strip_count = f->ns;
@@ -1495,14 +1530,15 @@ static void scene_setup(GX2ColorBuffer *color, GX2DepthBuffer *depth, u32 width,
 static void scene_body(u32 width, u32 height, GX2RBuffer *vbuf, GX2RBuffer *ibuf, float tile_x, float tile_y)
 {
     GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_REGISTER);
-    GX2SetFetchShader(&geo.fetchShader);
+    const bool raw = draw_screen[0] > 1.5f;   // raw mode (geo.vert's test): the scene's vertices are the decoded ones
+    GX2SetFetchShader(raw ? &geo_raw.fetchShader : &geo.fetchShader);
     GX2SetVertexShader(geo.vertexShader);
     GX2SetPixelShader(geo.pixelShader);
     if (u_screen_vs_loc != ~0u)
         GX2SetVertexUniformReg(u_screen_vs_loc, 4, (u32 *)draw_screen);
     if (u_screen_ps_loc != ~0u)
         GX2SetPixelUniformReg(u_screen_ps_loc, 4, (u32 *)draw_screen);
-    GX2RSetAttributeBuffer(vbuf, 0, sizeof(GpuVertex), 0);
+    GX2RSetAttributeBuffer(vbuf, 0, raw ? sizeof(WiiuVertex) : sizeof(GpuVertex), 0);
     GX2SetPixelTexture(&tex, tex0_loc);
     GX2SetPixelSampler(&sampler, tex0_loc);
     GX2SetPixelTexture(&fog_tex, fog_table_loc);
