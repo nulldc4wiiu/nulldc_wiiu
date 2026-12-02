@@ -576,6 +576,7 @@ static void keyed_list_init(u32 key)
     ta_cursor();
     wiiu_ta_parks++;
 }
+extern "C" int get_split_screen_preset();   // presets: 2 or 3 = multipass (one render per player view)
 // the game asked the PVR to render what the TA collected: hand the frame to the GX2 thread
 void StartRender()
 {
@@ -630,6 +631,15 @@ void StartRender()
     f->rtt_w = ((FB_X_CLIP.full >> 16) & 0x7FF) + 1;
     f->rtt_h = ((FB_Y_CLIP.full >> 16) & 0x3FF) + 1;
     canvas(f->canvas_w, f->canvas_h);
+    // split_screen=2/3 (multipass): a render whose pixel clip leaves part of the canvas out is one player's pass
+    {
+        const u32 x0 = FB_X_CLIP.full & 0x7FF, x1 = (FB_X_CLIP.full >> 16) & 0x7FF;
+        const u32 y0 = FB_Y_CLIP.full & 0x3FF, y1 = (FB_Y_CLIP.full >> 16) & 0x3FF;
+        f->clip[0] = x0; f->clip[1] = y0; f->clip[2] = x1; f->clip[3] = y1;
+        const int split = get_split_screen_preset();
+        f->split_pass = (split == 2 || split == 3) && !f->rtt && x0 <= x1 && y0 <= y1 &&
+                        (x0 > 0 || y0 > 0 || x1 + 1 < (u32)f->canvas_w || y1 + 1 < (u32)f->canvas_h);
+    }
     add_background(f);   // after the canvas and window sizes it covers
     f->fog_col_vert = FOG_COL_VERT;
     f->fog_clamp_min = FOG_CLAMP_MIN;
