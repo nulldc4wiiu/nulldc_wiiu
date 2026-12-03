@@ -18,7 +18,9 @@
 #include "font_roboto.h"
 #include "picker/picker_core.h"
 
-#define NULLDC_WIIU_VERSION "v0.805-U2.4"   // this Wii U release (upstream alpha 0.805); README-WiiU.md
+#include "version_wiiu.h"
+#include "updater_wiiu.h"
+#include "updates_ui_wiiu.h"
 
 void wiiu_gx2_show_ui(const u32 *px, u32 w, u32 h);
 void wiiu_gx2_hide_ui();
@@ -39,11 +41,15 @@ int s_battery = -1;   // GamePad battery level (0: charging, 1..6: level)
 struct TouchTap { bool tapped; int x, y; };
 TouchTap s_tap = { false, 0, 0 };
 bool s_touch_was = false;
+bool s_plus_alone = false, s_plus_dirty = false, s_plus_tapped = false;
+std::string s_last_notice_seen;
+u32 s_upd_badge_x = 0, s_upd_badge_w = 0;
 
 // the core's buttons, as a set over all controllers
 u32 read_buttons()
 {
     u32 b = 0;
+    bool plus_now = false, minus_now = false;
     static VPADStatus s_vs;
     static bool s_have_vs = false;
     static int s_stick_dir = 0;   // -1 up, 0 neutral, +1 down (with hysteresis)
@@ -114,6 +120,8 @@ u32 read_buttons()
         }
         if ((s_vs.hold & (VPAD_BUTTON_PLUS | VPAD_BUTTON_MINUS)) == (VPAD_BUTTON_PLUS | VPAD_BUTTON_MINUS))
             b |= PICKER_BTN_QUIT_COMBO;
+        if (s_vs.hold & VPAD_BUTTON_PLUS)  plus_now = true;
+        if (s_vs.hold & VPAD_BUTTON_MINUS) minus_now = true;
     }
     for (int c = 0; c < 4; c++)
     {
@@ -146,7 +154,13 @@ u32 read_buttons()
             b |= PICKER_BTN_PAGE_DOWN;
         if (((p.core & 0x1010) == 0x1010) || (classic && (p.exp & 0x1400) == 0x1400))
             b |= PICKER_BTN_QUIT_COMBO;
+        if ((p.core & 0x0010) || (classic && (p.exp & 0x0400))) plus_now = true;
+        if ((p.core & 0x1000) || (classic && (p.exp & 0x1000))) minus_now = true;
     }
+    if (minus_now) s_plus_dirty = true;
+    if (!plus_now && s_plus_alone && !s_plus_dirty) s_plus_tapped = true;
+    if (!plus_now && !minus_now) s_plus_dirty = false;
+    s_plus_alone = plus_now;
     return b;
 }
 
@@ -486,7 +500,15 @@ void draw_header_status(u32 *px)
     fill_rect(px, MARGIN, 14, 6, 28, ACCENT_ORANGE);
     text_px(px, MARGIN + 16, 12, 520, "nullDC for Wii U", HILITE);
     const u32 tw = text_width("nullDC for Wii U");
-    draw_badge(px, MARGIN + 26 + tw, 11, NULLDC_WIIU_VERSION, BADGE_BG, ACCENT_ORANGE);
+    const u32 vb_w = draw_badge(px, MARGIN + 26 + tw, 11, NULLDC_WIIU_VERSION, BADGE_BG, ACCENT_ORANGE);
+    UpdaterInfo uinfo;
+    wiiu_updater_get(&uinfo);
+    const bool unread_news = uinfo.has_notice && (s_last_notice_seen != uinfo.notice_id);
+    const char *ub_txt = uinfo.update_available ? "+ UPDATE!" : (unread_news ? "+ NEWS" : "+ Updates");
+    const u32 ub_bg = uinfo.update_available ? WARN_BG : (unread_news ? ROW_SEL : CARD_BG);
+    const u32 ub_fg = uinfo.update_available ? ACCENT_ORANGE : (unread_news ? OK_COL : DIM);
+    s_upd_badge_x = MARGIN + 26 + tw + vb_w + 10;
+    s_upd_badge_w = draw_badge(px, s_upd_badge_x, 11, ub_txt, ub_bg, ub_fg);
 
     // Right side: clock + GamePad battery + VMU/Lightgun state
     OSCalendarTime ct;
@@ -788,7 +810,7 @@ void draw(u32 *px)
 
         char count[24];
         snprintf(count, sizeof(count), "%d / %d", v.sel + 1, v.count);
-        draw_footer(px, "A: Play   Right: Per-Game   X: Options   Y: Help   L/R: Page", count);
+        draw_footer(px, "A: Play   Right: Per-Game   X: Options   Y: Help   +: Updates", count);
     }
     wiiu_gx2_show_ui(px, W, H);
 }
@@ -803,6 +825,34 @@ void draw_loading_popup(u32 *px)
     draw_border(px, bx, by, bw, bh, 2, ACCENT_ORANGE);
     const u32 tx = (W - text_width(msg)) / 2;
     text_px(px, tx, by + 20, bx + bw - 12, msg, HILITE);
+    wiiu_gx2_show_ui(px, W, H);
+}
+
+void draw_launching_screen(u32 *px, const char *name, bool is_bios)
+{
+    for (u32 i = 0; i < W * H; i++)
+        px[i] = BG;
+    draw_header_status(px);
+    const u32 bw = 640, bh = 250;
+    const u32 bx = (W - bw) / 2, by = (H - bh) / 2;
+    fill_rect(px, bx, by, bw, bh, CARD_BG);
+    draw_border(px, bx, by, bw, bh, 2, CARD_BORDER);
+    const u32 accent = is_bios ? ACCENT_BLUE : ACCENT_ORANGE;
+    fill_rect(px, bx + 2, by + bh - 6, bw - 4, 4, accent);
+    draw_disc_emblem(px, (int)(W / 2), (int)(by + 52), 26, accent, ACCENT_BLUE);
+    const char *hdr = is_bios ? "Launching Dreamcast BIOS..." : "Loading Dreamcast Game...";
+    const u32 hw = text_width(hdr);
+    text_px(px, (W - hw) / 2, by + 92, bx + bw - 20, hdr, accent);
+    const char *title = (name && *name) ? name : "Dreamcast";
+    const u32 nw = text_width(title);
+    if (nw <= bw - 48)
+        text_px(px, (W - nw) / 2, by + 132, bx + bw - 24, title, HILITE);
+    else
+        text_wrapped_box(px, bx + 24, by + 124, bw - 48, 2, title, HILITE);
+    const char *sub = is_bios ? "Initializing system BIOS, please wait..."
+                              : "Mounting disc & initializing BIOS, please wait...";
+    const u32 sw = text_width(sub);
+    text_px(px, (W - sw) / 2, by + 198, bx + bw - 20, sub, DIM);
     wiiu_gx2_show_ui(px, W, H);
 }
 // Options page (picker_core); main_wiiu.cpp reads them with wiiu_picker_options, picker shown or not
@@ -876,6 +926,12 @@ const int WIIU_GAME_OPTIONS = 4;   // fastmem, lightgun, render, slow_sound: rea
 const char *option_label(int i) { return options[i].label; }
 const char *option_help(int i) { return i >= 0 && i < options_count() ? options[i].help : nullptr; }
 } // namespace
+
+uint32_t wiiu_ui_font_line() { return FONT_LINE; }
+uint32_t wiiu_ui_text_width(const char *s) { return text_width(s); }
+void wiiu_ui_text_px(uint32_t *px, uint32_t x, uint32_t y, uint32_t max_x, const char *s, uint32_t col) { text_px(px, x, y, max_x, s, col); }
+uint32_t wiiu_ui_text_wrapped(uint32_t *px, uint32_t x, uint32_t y, uint32_t max_w, uint32_t max_lines, const char *s, uint32_t col) { return text_wrapped_box(px, x, y, max_w, max_lines, s, col); }
+uint32_t wiiu_ui_draw_badge(uint32_t *px, uint32_t x, uint32_t y, const char *label, uint32_t bg, uint32_t fg) { return draw_badge(px, x, y, label, bg, fg); }
 
 // the HOME menu (home_menu_wiiu.cpp), drawn over the paused game as a modern floating modal card
 void wiiu_menu_draw(u32 *px, const char *title, const char *const *rows, int n, int sel, const char *help)
@@ -1042,7 +1098,7 @@ static void setup(const char *home)
         "[Multi-Disc] Name files '(Disc 1)/(Disc 2)' in 1 folder; swap in HOME",
         "[VMU Full / Save] Open 'Dreamcast menu (no disc)' -> File -> VMU",
         "[No BIOS/Games] BIOS in sd:/wiiu/nulldc/data/ (all lowercase)",
-        "[Formats] Extracted .gdi, .cdi, .mds, .elf (no .chd/.zip yet)",
+        "[Formats] .gdi, .cue/.bin, .chd, .cdi, .mds, .elf (extract .zip/.7z)",
         nullptr,
     };
     static const char *const optimize[] = {
@@ -1687,6 +1743,13 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
         picker_core_select_name(last);
     printf("[picker] %d choices under %s\n", picker_core_view()->count, picker_core_content_dir());
 
+    wiiu_updater_init();
+    s_last_notice_seen = wiiu_settings_get(wiiu_config_path(), "last_notice_id");
+    if (wiiu_settings_get(wiiu_config_path(), "auto_update") != "off")
+        wiiu_updater_check_async();
+    UpdaterState last_upd_state = UPD_IDLE;
+    s_plus_alone = s_plus_dirty = s_plus_tapped = false;
+
     std::vector<u32> px(W * H);
     bool chosen = false;
     picker_view shown = {};
@@ -1753,7 +1816,11 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             {
                 const int lx = (int)MARGIN, ly = 68, lw = 556, rx = lx + lw + 16, rw = (int)W - (int)MARGIN - rx;
                 const int row_h = (int)FONT_LINE + 10;
-                if (tap.x >= lx && tap.x < lx + lw && tap.y >= ly + 8 && tap.y < ly + 8 + cur.visible * row_h)
+                if (tap.y >= 4 && tap.y < 52 && s_upd_badge_w > 0 && tap.x >= (int)s_upd_badge_x && tap.x < (int)(s_upd_badge_x + s_upd_badge_w))
+                {
+                    s_plus_tapped = true;
+                }
+                else if (tap.x >= lx && tap.x < lx + lw && tap.y >= ly + 8 && tap.y < ly + 8 + cur.visible * row_h)
                 {
                     const int idx = cur.top + (tap.y - (ly + 8)) / row_h;
                     if (idx >= 0 && idx < cur.count)
@@ -1780,9 +1847,30 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
                 {
                     if (tap.x >= 320 && tap.x < 500) { btns |= PICKER_BTN_OPTIONS; pressed |= PICKER_BTN_OPTIONS; }
                     else if (tap.x >= 500 && tap.x < 640) { btns |= PICKER_BTN_HELP; pressed |= PICKER_BTN_HELP; }
+                    else if (tap.x >= 640 && tap.x < 820) { s_plus_tapped = true; }
                 }
             }
         }
+
+        if (!picker_core_view()->options && !picker_core_view()->help && s_plus_tapped)
+        {
+            s_plus_tapped = false;
+            bool quit_after_update = false;
+            wiiu_updates_modal(px.data(), &quit_after_update);
+            s_last_notice_seen = wiiu_settings_get(wiiu_config_path(), "last_notice_id");
+            if (quit_after_update)
+            {
+                chosen = false;
+                break;
+            }
+            prev_btns = ~0u;
+            s_touch_was = true;
+            s_tap.tapped = false;
+            s_plus_alone = s_plus_dirty = false;
+            first = true;
+            continue;
+        }
+        s_plus_tapped = false;
 
         // Y inside Options -> Quick Profiles & Factory Reset
         if (picker_core_view()->options && (pressed & PICKER_BTN_HELP))
@@ -1852,6 +1940,13 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             load_meta_details();
             first = true;
         }
+        UpdaterInfo ucheck;
+        wiiu_updater_get(&ucheck);
+        if (ucheck.state != last_upd_state)
+        {
+            last_upd_state = ucheck.state;
+            first = true;
+        }
         OSCalendarTime ct;
         OSTicksToCalendarTime(OSGetTime(), &ct);
         const picker_view &v = *picker_core_view();
@@ -1868,9 +1963,12 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
     {
         const picker_entry *e = picker_core_selected();
         snprintf(path, size, "%s", e->path);
+        draw_launching_screen(px.data(), e->name, e->path[0] == 0);
+        wiiu_gx2_frame();
         wiiu_settings_set(wiiu_config_path(), "last_game", e->name);
         printf("[picker] chose '%s'\n", e->name);
+        return true;
     }
-    wiiu_gx2_hide_ui();   // the framebuffer path, black until the game's first frame
-    return chosen;
+    wiiu_gx2_hide_ui();
+    return false;
 }

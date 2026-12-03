@@ -53,6 +53,7 @@ extern int EmuMain(int argc, char *argv[]);
 extern u32 wiiu_vblanks, wiiu_renders, wiiu_ta_lists;
 bool wiiu_gx2_init();
 void wiiu_gx2_frame();
+void wiiu_gx2_hide_ui();
 void wiiu_gx2_shutdown();
 void wiiu_audio_init();
 bool wiiu_pick_game(const char *home, char *path, size_t size);
@@ -1002,10 +1003,12 @@ static int app_main()
         remove(NULLDC_HOME "restart.txt");
     }
     // no game named: let the user choose one
+    bool boot_loading_ui = false;
     if (video && !selectedFilePath[0] && picker)
     {
         wiiu_kpad_init();
-        if (!wiiu_pick_game(home, selectedFilePath, sizeof(selectedFilePath)))
+        boot_loading_ui = wiiu_pick_game(home, selectedFilePath, sizeof(selectedFilePath));
+        if (!boot_loading_ui)
         {
             // quit from the picker (+ and -) or HOME, Close: ask for the Wii U Menu if nobody has yet, then keep serving
             // ProcUI (the HOME and release handling need GX2 up) until it says exit. Shutting GX2 down at once, with
@@ -1163,6 +1166,11 @@ static int app_main()
     }
     while (wiiu_app_running())
     {
+        if (video && boot_loading_ui && (done || wiiu_renders > 0 || wiiu_vblanks >= 25))
+        {
+            wiiu_gx2_hide_ui();
+            boot_loading_ui = false;
+        }
         if (video && !done)
             wiiu_gx2_frame();   // waits for VSync
         else
@@ -1170,7 +1178,7 @@ static int app_main()
         if (emu_running && !done)
         {
             wiiu_rumble_tick(wiiu_vblanks);
-            if (video)
+            if (video && !boot_loading_ui)
                 wiiu_overlay_tick();
         }
         if (video && !done && emu_running)

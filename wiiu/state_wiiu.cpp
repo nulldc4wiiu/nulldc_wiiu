@@ -5,6 +5,7 @@
 // menu is open (main_wiiu.cpp calls wiiu_state_service from the park loop): the menu asks and waits. A load first
 // keeps the running state in memory, so "Undo the load" can go back to it.
 #include "state_wiiu.h"
+#include "version_wiiu.h"
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <stdio.h>
@@ -70,7 +71,7 @@ struct SectionHead
     char name[24];
     uint32_t size;
 };
-const char *build_id() { return __DATE__ " " __TIME__; }
+const char *build_id() { return NULLDC_STATE_ABI; }
 
 std::vector<StateSection *> sorted()
 {
@@ -194,7 +195,7 @@ volatile bool writing;
 size_t write_size;
 char write_path[600];
 const char *volatile status = "";   // for the menu: the last result (static strings: the writer thread sets it)
-int writer_main(int, const char **)
+int writer_main(int, void *)
 {
     const OSTime t0 = OSGetSystemTime();
     mkdir(dir().c_str(), 0777);
@@ -250,29 +251,51 @@ void do_save(int slot)
 
 void do_load(int slot)
 {
-    std::vector<uint8_t> file;
     const std::string path = slot_path(slot);
     const OSTime t0 = OSGetSystemTime();
     safefile_recover(path.c_str(), ".new");
-    if (FILE *f = fopen(path.c_str(), "rb"))
-    {
-        fseek(f, 0, SEEK_END);
-        const long n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (n > 0)
-        {
-            file.resize((size_t)n);
-            if (fread(file.data(), 1, file.size(), f) != file.size())
-                file.clear();
-        }
-        fclose(f);
-    }
-    if (file.empty())
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f)
     {
         req_error = "That slot is empty.";
         return;
     }
-    // the running state, for undo
+    Header h;
+    const bool hdr_ok = fread(&h, sizeof(h), 1, f) == 1;
+    if (!hdr_ok || memcmp(h.magic, MAGIC, 8))
+    {
+        fclose(f);
+        req_error = "Not a valid nullDC save state.";
+        return;
+    }
+    if (strncmp(h.build, build_id(), sizeof(h.build)))
+    {
+        fclose(f);
+        req_error = "Old save state from a previous version (VMU saves are safe). Save over this slot to replace it.";
+        return;
+    }
+    if (h.layout != layout())
+    {
+        fclose(f);
+        req_error = "Saved with different controllers (light gun, players, or rumble).";
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> file;
+    if (n > 0 && (uint32_t)n == h.size)
+    {
+        file.resize((size_t)n);
+        if (fread(file.data(), 1, file.size(), f) != file.size())
+            file.clear();
+    }
+    fclose(f);
+    if (file.empty())
+    {
+        req_error = "This save state file is incomplete or corrupted.";
+        return;
+    }
     const size_t need = serialize(nullptr, 0);
     undo_size = ensure(undo_buf, undo_cap, need) && serialize(undo_buf, undo_cap) == need ? need : 0;
     req_error = apply(file.data(), file.size());
@@ -350,7 +373,9 @@ std::string wiiu_state_slot_info(int slot)
     localtime_r(&t, &tmv);
     char b[48];
     strftime(b, sizeof(b), "%Y-%m-%d %H:%M", &tmv);
-    return strncmp(h.build, build_id(), sizeof(h.build)) ? std::string(b) + ", another build" : std::string(b);
+    return strncmp(h.build, build_id(), sizeof(h.build))
+           ? std::string(b) + " [OLD VERSION]"
+           : std::string(b);
 }
 bool wiiu_state_can_undo() { return undo_size != 0; }
 const char *wiiu_state_status() { return writing ? "Saving..." : status; }
