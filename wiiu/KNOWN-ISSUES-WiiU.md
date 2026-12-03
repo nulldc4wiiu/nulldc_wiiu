@@ -2,6 +2,25 @@
 
 By release, the latest first. See [README-WiiU.md](../README-WiiU.md) for installing and settings, and [BENCHES-WiiU.md](BENCHES-WiiU.md) for speed.
 
+## v0.805-U2.4
+
+- **Dead or Alive 2** fights run at about 99.6%, close to full speed.
+- **Street Fighter III: 3rd Strike:** fights are at full speed now and Chun-Li's broken sprites are fixed; its
+  other visual artifacts (U2) haven't been checked again.
+- **MagForce Racing** split screen (2 to 4 players): the new split-screen drawing hasn't been tested on a console
+  yet. Single player played without flicker.
+- **Video cable is VGA by default** (since U2.1): a game that refuses VGA or shows a "VGA not supported" screen
+  needs Video cable set to Composite or RGB SCART on the options page. Gunbird 2 is one.
+- **Disc formats:** `.cue` sheets must be Redump GD-ROM dumps (single-density and high-density areas, one BINARY
+  file per track); `.chd` must be a GD-ROM image (made by chdman from a `.gdi` or `.cue`).
+- **Save states** made by U2.x don't load in U2.4 (a save state loads only in the build that made it).
+- **Graphics:** the GPU now does the vertex scaling. If a game shows polygons in the wrong place where U2.2 drew
+  them right, add `gpu_convert=0` to `wiiu.cfg` and report the game.
+- **HOME held, then Close:** U2.1 fixed a hang when exiting through HOME; holding HOME and choosing Close in the
+  Wii U HOME Menu (a freeze in U2) hasn't been tested again. Quitting from nullDC's own menu is safe.
+- Still open from U2 (see below): the sound effects processor (DSP), the rendering items, fast-forward's speed,
+  the light gun's offset, rumble on Wii Remotes, Gunbird 2's stick, Change disc during a boot, and Windows CE games.
+
 ## v0.800-U2
 
 - **Dead or Alive 2** fights run at about 96% (87% in U1): the emulated CPU's core is still the limit.

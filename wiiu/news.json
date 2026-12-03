@@ -1,0 +1,6 @@
+{
+  "id": "2026-12-02-u24",
+  "date": "2026-12-02",
+  "title": "Welcome to U2.4 (alpha 0.805 + .chd/.cue)",
+  "body": "Core updated to 0.805 with .chd/.cue support, SF3 sprite fixes, and faster 3D. Old U2.3.1 save states are incompatible, but your VMU saves are safe!"
+}

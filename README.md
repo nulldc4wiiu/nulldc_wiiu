@@ -48,6 +48,7 @@ If my releases, console testing, guides, or community support helped you enjoy D
 - **Light Gun & Rumble:** Automatic light gun support for *The House of the Dead 2*, *Confidential Mission*, and *Death Crimson OX* (Wii Remote IR pointer, GamePad touchscreen gun, or 2-player combinations), plus Puru Puru Pack rumble on GamePad and Pro Controller.
 - **Customizable Controls & Fast-Forward:** Per-controller button remapping with turbo (saved globally or per game) and hold-to-fast-forward (`-`).
 - **More Disc Formats:** `.gdi`, Redump `.cue` + `.bin`, `.chd`, `.cdi`, `.mds` and `.elf`.
+- **Split-Screen Games:** each player's view stays on screen in games that draw them as separate passes (MagForce Racing 2 to 4 players).
 - **Expanded Display & Timing Options:** `4:3` / `16:9` aspect ratio, `VGA` / `Composite` / `RGB SCART` video cable modes, frameskip, render IRQ timing, and automatic session logging in `benchmarks.txt`.
 
 ---
@@ -66,7 +67,7 @@ Want to help expand the catalog? Every run automatically appends performance sta
 > **Critical Warnings & Known Limitations**
 >
 > - **Windows CE games are NOT supported (Hard Freeze):** Titles built on Sega's Windows CE SDK (e.g., *Sega Rally 2*, *South Park: Chef's Luv Shack*, *4x4 Evolution*, *Resident Evil 2*) currently trigger a **full Wii U system freeze requiring a hard reboot**. Avoid launching WinCE titles for now.
-> - **Photosensitivity / Flicker:** *Magforce Racing* currently develops severe progressive screen flickering during gameplay.
+> - **Magforce Racing:** single player played without flicker in `v0.805-U2.4`'s console test; the new split-screen drawing for 2 to 4 players hasn't been tested on a console yet. Report any flicker you still see.
 > - See **[KNOWN-ISSUES-WiiU.md](wiiu/KNOWN-ISSUES-WiiU.md)** for the full list of known bugs.
 
 ---
@@ -189,7 +190,8 @@ No — `nullDC4WiiU` is distributed as a `.wuhb` package and requires **Aroma**.
 
 ### Planned Features & Future Improvements
 
-- **`.chd` support, CPU optimizations, and split-screen flicker fixes (`#4`, `#6`):** Top priorities being investigated for the next major core update (`U3`).
+- **Done in `v0.805-U2.4`:** `.chd` and `.cue` support, Street Fighter III and Dead or Alive 2 speed, and the split-screen drawing for `#4` (2 to 4 players still to be confirmed on a console).
+- **Next:** more CPU optimizations (`#6`).
 - **USB storage (`#5`) and Cheat support:** Tracked as possible future enhancements, with no ETA yet.
 
 ---
@@ -229,6 +231,6 @@ GamePad VMU, UI Enhancements, Release Management & Wiki: ClaudiWolf2056
 
 Community Hardware Testing & Benchmarks: Zeox gamer, sunspot01, A$AP VENUM, David Hernandez
 
-Original Emulator Base: The nullDC and nullDC4Wii teams (with Xale)
+Original Emulator Base: The nullDC and nullDC4Wii teams (with Xale); `v0.805-U2.4` includes nullDC4Wii alpha 0.805
 
 `.chd` support: libchdr (Romain Tisserand and contributors), with the LZMA SDK, miniz and Zstandard
