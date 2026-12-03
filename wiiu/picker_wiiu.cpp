@@ -827,6 +827,34 @@ void draw_loading_popup(u32 *px)
     text_px(px, tx, by + 20, bx + bw - 12, msg, HILITE);
     wiiu_gx2_show_ui(px, W, H);
 }
+
+void draw_launching_screen(u32 *px, const char *name, bool is_bios)
+{
+    for (u32 i = 0; i < W * H; i++)
+        px[i] = BG;
+    draw_header_status(px);
+    const u32 bw = 640, bh = 250;
+    const u32 bx = (W - bw) / 2, by = (H - bh) / 2;
+    fill_rect(px, bx, by, bw, bh, CARD_BG);
+    draw_border(px, bx, by, bw, bh, 2, CARD_BORDER);
+    const u32 accent = is_bios ? ACCENT_BLUE : ACCENT_ORANGE;
+    fill_rect(px, bx + 2, by + bh - 6, bw - 4, 4, accent);
+    draw_disc_emblem(px, (int)(W / 2), (int)(by + 52), 26, accent, ACCENT_BLUE);
+    const char *hdr = is_bios ? "Launching Dreamcast BIOS..." : "Loading Dreamcast Game...";
+    const u32 hw = text_width(hdr);
+    text_px(px, (W - hw) / 2, by + 92, bx + bw - 20, hdr, accent);
+    const char *title = (name && *name) ? name : "Dreamcast";
+    const u32 nw = text_width(title);
+    if (nw <= bw - 48)
+        text_px(px, (W - nw) / 2, by + 132, bx + bw - 24, title, HILITE);
+    else
+        text_wrapped_box(px, bx + 24, by + 124, bw - 48, 2, title, HILITE);
+    const char *sub = is_bios ? "Initializing system BIOS, please wait..."
+                              : "Mounting disc & initializing BIOS, please wait...";
+    const u32 sw = text_width(sub);
+    text_px(px, (W - sw) / 2, by + 198, bx + bw - 20, sub, DIM);
+    wiiu_gx2_show_ui(px, W, H);
+}
 // Options page (picker_core); main_wiiu.cpp reads them with wiiu_picker_options, picker shown or not
 const char *const on_off[] = { "on", "off" }, *const off_on[] = { "off", "on" };
 const char *const sizes[] = { "960x720", "640x480" }, *const slow_sound[] = { "slows down", "keeps pitch" };
@@ -1935,9 +1963,12 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
     {
         const picker_entry *e = picker_core_selected();
         snprintf(path, size, "%s", e->path);
+        draw_launching_screen(px.data(), e->name, e->path[0] == 0);
+        wiiu_gx2_frame();
         wiiu_settings_set(wiiu_config_path(), "last_game", e->name);
         printf("[picker] chose '%s'\n", e->name);
+        return true;
     }
-    wiiu_gx2_hide_ui();   // the framebuffer path, black until the game's first frame
-    return chosen;
+    wiiu_gx2_hide_ui();
+    return false;
 }
