@@ -23,7 +23,14 @@ int s_ring_head = 0;
 int s_ring_count = 0;
 
 std::string s_last_payload;
+std::string s_last_sent_payload;
+OSTime s_last_send_time = 0;
 bool s_curl_inited = false;
+
+bool starts_with(const char *s, const char *prefix)
+{
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
 
 bool take_ring_lock()
 {
@@ -60,8 +67,12 @@ void wiiu_report_log_push(const char *line)
     if (!line || !*line || !take_ring_lock())
         return;
     static uint32_t s_spam_count = 0;
-    const bool is_spam = (!strncmp(line, "GetMemPtr: unsupported area", 27) ||
-                          !strncmp(line, "[vmem] Read", 11));
+    const bool is_spam = (starts_with(line, "GetMemPtr: unsupported area") ||
+                          starts_with(line, "GetMemPtr: Area 0 address") ||
+                          starts_with(line, "[vmem] Read") ||
+                          starts_with(line, "Write to Boot ROM") ||
+                          starts_with(line, "Read from unassigned area0") ||
+                          starts_with(line, "Unimplemented opcode:"));
     if (is_spam)
     {
         s_spam_count++;
@@ -91,7 +102,8 @@ void wiiu_report_log_push(const char *line)
 
 bool wiiu_report_save(const char *type, const char *reason, const char *game_name,
                       uint32_t pc, int seconds, uint32_t renders, uint32_t vblanks,
-                      int rt_w, int fastmem, int disc_kbps, int cable, int fskip, int rdelay)
+                      int rt_w, int fastmem, int disc_kbps, int cable, int fskip, int rdelay,
+                      const char *disc_fmt, uint32_t bios_crc, int fps_limit)
 {
     const float avg_fps = seconds > 0 ? (float)renders / (float)seconds : 0.0f;
     const float avg_vbl = seconds > 0 ? (float)vblanks / (float)seconds : 0.0f;
@@ -105,7 +117,7 @@ bool wiiu_report_save(const char *type, const char *reason, const char *game_nam
              "Version: %s\n"
              "Game: %s\n"
              "Stats: time %ds | avg FPS %.1f | vblanks/s %.1f | renders %u | pc %08x\n"
-             "Options: %dx%d | fastmem=%d | disc=%s | cable=%s | fskip=%d | rdelay=%d\n"
+             "Options: %dx%d | fastmem=%d | disc=%s | cable=%s | fskip=%d | rdelay=%d | fpslim=%d | fmt=%s | bios=%08x\n"
              "Reason: %s\n\n"
              "--- Last log lines ---\n",
              type ? type : "SESSION",
@@ -113,6 +125,7 @@ bool wiiu_report_save(const char *type, const char *reason, const char *game_nam
              (game_name && *game_name) ? game_name : "no disc",
              seconds, avg_fps, avg_vbl, renders, pc,
              rt_w, rt_w * 3 / 4, fastmem, disc_str, cable_str, fskip, rdelay,
+             fps_limit ? 1 : 0, (disc_fmt && *disc_fmt) ? disc_fmt : "none", (unsigned)bios_crc,
              (reason && *reason) ? reason : "Manual user report");
 
     std::string out = hdr;
@@ -153,6 +166,13 @@ bool wiiu_report_send(char *status_out, size_t status_sz)
         snprintf(status_out, status_sz, "No report data available.");
         return false;
     }
+    const OSTime now = OSGetSystemTime();
+    if (s_last_send_time != 0 && s_last_payload == s_last_sent_payload &&
+        OSTicksToSeconds(now - s_last_send_time) < 15)
+    {
+        snprintf(status_out, status_sz, "Already sent a few seconds ago (saved to crash_report.txt).");
+        return true;
+    }
     if (!s_curl_inited)
     {
         curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -192,6 +212,8 @@ bool wiiu_report_send(char *status_out, size_t status_sz)
 
     if (res == CURLE_OK && http_code >= 200 && http_code < 300)
     {
+        s_last_send_time = now;
+        s_last_sent_payload = s_last_payload;
         snprintf(status_out, status_sz, "Report sent! Thank you. (Also saved to crash_report.txt)");
         return true;
     }

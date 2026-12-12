@@ -29,6 +29,139 @@ bool wiiu_app_running();   // main_wiiu.cpp
 extern "C" int wiiu_pad_shift;   // ogc_compat.cpp
 
 static bool s_bios_ok = false;
+static std::string s_bios_badge = "BIOS: Missing!";
+static std::string s_bios_err;
+static u32 s_bios_crc = 0;
+extern bool wiiu_audio_fps_limit;   // audio_wiiu.cpp
+
+extern "C" unsigned wiiu_bios_crc32() { return (unsigned)s_bios_crc; }
+
+static void validate_bios(const std::string &data_dir)
+{
+    s_bios_ok = false;
+    s_bios_crc = 0;
+    s_bios_badge = "BIOS: Missing!";
+    s_bios_err.clear();
+
+    const std::string boot_path = data_dir + "/data/dc_boot.bin";
+    FILE *f = fopen(boot_path.c_str(), "rb");
+    if (!f)
+    {
+        s_bios_err = "BIOS NOT FOUND: place dc_boot.bin (2 MB) and dc_flash.bin (128 KB) in data/";
+        printf("[bios] missing: %s\n", boot_path.c_str());
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    const long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz != 2097152L)
+    {
+        fclose(f);
+        s_bios_badge = "BIOS: Invalid!";
+        s_bios_err = "INVALID BIOS: dc_boot.bin must be 2,097,152 bytes (2 MB), got " + std::to_string(sz) + " bytes.";
+        printf("[bios] %s\n", s_bios_err.c_str());
+        return;
+    }
+
+    std::vector<unsigned char> buf(16384);
+    u32 crc = 0xFFFFFFFFu;
+    u32 win = 0;
+    bool has_sega = false, has_esag = false;
+    bool first_chunk = true, uniform_head = true;
+    unsigned char head4[4] = { 0, 0, 0, 0 };
+    size_t total = 0;
+
+    while (total < 2097152u)
+    {
+        const size_t n = fread(buf.data(), 1, buf.size(), f);
+        if (n == 0)
+            break;
+        if (first_chunk)
+        {
+            first_chunk = false;
+            for (int k = 0; k < 4 && (size_t)k < n; k++)
+                head4[k] = buf[k];
+            const size_t chk = n < 1024 ? n : 1024;
+            for (size_t i = 1; i < chk; i++)
+                if (buf[i] != buf[0]) { uniform_head = false; break; }
+        }
+        for (size_t i = 0; i < n; i++)
+        {
+            const unsigned char b = buf[i];
+            win = (win << 8) | b;
+            if (win == 0x53454741u) has_sega = true;      // "SEGA"
+            else if (win == 0x45534147u) has_esag = true; // byte-swapped "ESAG"
+            crc ^= b;
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+        total += n;
+    }
+    fclose(f);
+    s_bios_crc = ~crc;
+
+    const bool is_archive =
+        (head4[0] == 'P' && head4[1] == 'K' && head4[2] == 3 && head4[3] == 4) ||
+        (head4[0] == '7' && head4[1] == 'z' && head4[2] == 0xBC && head4[3] == 0xAF) ||
+        (head4[0] == 'R' && head4[1] == 'a' && head4[2] == 'r' && head4[3] == '!') ||
+        (head4[0] == 0x1F && head4[1] == 0x8B);
+    const u32 first_op = (u32)head4[0] | ((u32)head4[1] << 8);
+
+    if (total != 2097152u)
+    {
+        s_bios_badge = "BIOS: Invalid!";
+        s_bios_err = "CORRUPT BIOS: failed reading dc_boot.bin from SD card.";
+    }
+    else if (is_archive)
+    {
+        s_bios_badge = "BIOS: Invalid!";
+        s_bios_err = "INVALID BIOS: dc_boot.bin is a compressed archive (ZIP/7z/RAR). Extract it first.";
+    }
+    else if (uniform_head || first_op == 0x0000u || first_op == 0xFFFFu)
+    {
+        s_bios_badge = "BIOS: Invalid!";
+        s_bios_err = "CORRUPT BIOS: dc_boot.bin is blank or damaged (0x00/0xFF). Replace it with a valid Dreamcast BIOS.";
+    }
+    else if (!has_sega && has_esag)
+    {
+        s_bios_badge = "BIOS: Invalid!";
+        s_bios_err = "INVALID BIOS: dc_boot.bin is byte-swapped. Use a standard little-endian Dreamcast BIOS.";
+    }
+    else if (!has_sega)
+    {
+        s_bios_badge = "BIOS: Invalid!";
+        s_bios_err = "INVALID BIOS: dc_boot.bin does not look like a Dreamcast BIOS. Verify your file in data/.";
+    }
+    else
+    {
+        const std::string flash_path = data_dir + "/data/dc_flash.bin";
+        FILE *ff = fopen(flash_path.c_str(), "rb");
+        if (!ff)
+        {
+            s_bios_badge = "BIOS: Incomplete";
+            s_bios_err = "BIOS INCOMPLETE: dc_flash.bin (128 KB) is missing from data/.";
+        }
+        else
+        {
+            fseek(ff, 0, SEEK_END);
+            const long fsz = ftell(ff);
+            fclose(ff);
+            if (fsz != 131072L)
+            {
+                s_bios_badge = "BIOS: Invalid!";
+                s_bios_err = "INVALID FLASH: dc_flash.bin must be 131,072 bytes (128 KB), got " + std::to_string(fsz) + " bytes.";
+            }
+            else
+            {
+                s_bios_ok = true;
+                s_bios_badge = "BIOS: Ready";
+                printf("[bios] valid dc_boot.bin crc=%08x + dc_flash.bin (128 KB)\n", (unsigned)s_bios_crc);
+                return;
+            }
+        }
+    }
+    printf("[bios] invalid (crc=%08x): %s\n", (unsigned)s_bios_crc, s_bios_err.c_str());
+}
 static std::string settings_home;
 std::string wiiu_game_settings_path(const char *game_path);
 static bool inspect_gdi_header(const char *gdi_path, bool *out_wince, bool *out_vga,
@@ -794,7 +927,7 @@ void draw(u32 *px)
 
             // BIOS status badge
             const u32 bios_y = ry + rh - 94;
-            draw_badge(px, rx + 14, bios_y, s_bios_ok ? "BIOS: Ready" : "BIOS: Missing!",
+            draw_badge(px, rx + 14, bios_y, s_bios_badge.c_str(),
                        s_bios_ok ? OK_BG : WARN_BG, s_bios_ok ? OK_COL : WARN_COL);
 
             // Touchable action buttons at the bottom of the right card
@@ -865,6 +998,7 @@ const char *const cables[] = { "VGA (480p 60Hz)", "Composite", "RGB SCART" };
 const char *const fskips[] = { "0 (off)", "1", "2", "auto", "auto max" };
 const char *const rdelays[] = { "flycast (auto)", "on (hw-like)", "off (instant)" };
 const char *const vmu_modes[] = { "off", "corner (bottom-left)", "gamepad dedicated" };
+const char *const fps_limits[] = { "audio sync", "off (unlocked)" };
 const picker_option options[] = {
     { "fastmem", "Fast memory",
       "Dreamcast memory mapped straight into the Wii U's: about 12% faster in 3D games. Turn it off if a game "
@@ -920,6 +1054,9 @@ const picker_option options[] = {
     { "pad1_p2", "1st pad as Player 2",
       "Off: GamePad and 1st controller share Player 1. On: GamePad is Player 1 and 1st controller (Pro/Classic/Wiimote) becomes Player 2.",
       off_on, 2, 0 },
+    { "fps_limit", "FPS limiter",
+      "Audio sync holds real 60Hz speed (default). Off removes audio-queue waits if 2D games stutter with frameskip off.",
+      fps_limits, 2, 0 },
 };
 int options_count() { return (int)(sizeof(options) / sizeof(options[0])); }
 const int WIIU_GAME_OPTIONS = 4;   // fastmem, lightgun, render, slow_sound: read after the game is chosen
@@ -1055,18 +1192,8 @@ static void setup(const char *home)
     bios_help = "Dreamcast BIOS: dc_boot.bin and dc_flash.bin in " + data_dir + "/data/. Memory cards A1-D2 are "
                 "vmu_save_*.bin there too; the Dreamcast menu's File screen copies and deletes saves.";
     cfg.help_extra = bios_help.c_str();
-    warning.clear();
-    std::string boot = data_dir + "/data/dc_boot.bin";
-    if (FILE *f = fopen(boot.c_str(), "rb"))
-    {
-        fclose(f);
-        s_bios_ok = true;
-    }
-    else
-    {
-        s_bios_ok = false;
-        warning = "BIOS NOT FOUND: nothing will boot until dc_boot.bin and dc_flash.bin are in data/";
-    }
+    validate_bios(data_dir);
+    warning = s_bios_err;
     cfg.warning = warning.empty() ? nullptr : warning.c_str();
     // the core's mapping (plugs/drkMapleDevices): by position, the bottom button is the Dreamcast's A
     static const char *const controls[] = {
@@ -1160,7 +1287,7 @@ int wiiu_option_value(int i) { return picker_core_option(i); }
 bool wiiu_option_transient(int i) { return options[i].transient != 0; }
 bool wiiu_option_per_game(int i)
 {
-    return i == 0 || i == 2 || i == 3 || (i >= 11 && i <= 14) || i == 16;
+    return i == 0 || i == 2 || i == 3 || (i >= 11 && i <= 14) || i == 16 || i == 17;
 }
 // the value index of `value` for option i, -1 if it isn't one of its values
 static int option_index(int i, const char *value)
@@ -1327,7 +1454,8 @@ void wiiu_picker_options(const char *home, bool *fastmem, bool *lightgun, int *r
     *lightgun = picker_core_option(1) == 1;   // off_on: index 1 is "on"
     *render_width = picker_core_option(2) == 1 ? 640 : 960;
     *keep_pitch = picker_core_option(3) == 1;
-    wiiu_pad_shift = picker_core_option(16) == 1;   // off_on: index 1 is "on"
+    wiiu_pad_shift = picker_core_option(16) == 1;       // off_on: index 1 is "on"
+    wiiu_audio_fps_limit = picker_core_option(17) == 0; // 0: audio sync, 1: off (unlocked)
 }
 
 void wiiu_picker_extra_options(const char *home, int *ratio, int *cable, int *frameskip, int *render_delay)
@@ -1527,6 +1655,32 @@ static bool wince_warning(std::vector<u32> &px)
         wiiu_gx2_frame();
     }
     return false;
+}
+
+static void bios_warning(std::vector<u32> &px)
+{
+    const char *const rows[] = { "Back to the game list" };
+    const char *help = s_bios_err.empty()
+        ? "Missing or invalid Dreamcast BIOS in sd:/wiiu/nulldc/data/."
+        : s_bios_err.c_str();
+    int drawn = -1;
+    u32 held = ~0u;
+    while (wiiu_app_running())
+    {
+        const u32 b = read_buttons(), pressed = b & ~held;
+        held = b;
+        if (pressed & (PICKER_BTN_BACK | PICKER_BTN_ACCEPT))
+            return;
+        if (drawn < 0)
+        {
+            wiiu_menu_draw(px.data(), "Dreamcast BIOS Error", rows, 1, 0, help);
+            for (u32 i = 0; i < W * H; i++)
+                px[i] |= 0xFF;
+            wiiu_gx2_show_ui(px.data(), W, H);
+            drawn = 0;
+        }
+        wiiu_gx2_frame();
+    }
 }
 
 static void set_global_opt(int id, int val_idx)
@@ -1916,6 +2070,15 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             break;
         if (ev == PICKER_CHOSE)
         {
+            if (!s_bios_ok)
+            {
+                bios_warning(px);
+                prev_btns = ~0u;
+                s_touch_was = true;
+                s_tap.tapped = false;
+                first = true;
+                continue;
+            }
             const picker_entry *e = picker_core_selected();
             if (disc_uses_wince(e->path))
             {

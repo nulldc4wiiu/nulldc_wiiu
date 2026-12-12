@@ -30,6 +30,7 @@ static const float BASE_RATIO = 44100.0f / 48000.0f;
 // over 100% (when the emulator runs ahead the full ring paces it, and this keeps the queue from sitting full)
 // The picker's "Sound when slow" option sets the floor: 0.97 keeps the pitch and lets the queue run dry instead (gaps)
 float wiiu_audio_min_speed = 0.60f;
+bool wiiu_audio_fps_limit = true;        // picker "FPS limiter": false skips pacing sleep in write_block()
 static const float MAX_SPEED = 1.005f;
 static const u32 BLOCK = 64;             // samples written and flushed at a time
 
@@ -229,10 +230,13 @@ static void write_block()
         // wait for room, a frame callback at a time, but never long: a stopped voice frees nothing, and an
         // output that drains far below the sample rate (Cemu's, when its audio device stalls; the steering never
         // goes below 60%) isn't waited for at all, rather than holding the emulator at a crawl
-        for (int i = 0; i < 50 && playing && !output_stalled && queued() + BLOCK > MAX_QUEUED; i++)
+        if (wiiu_audio_fps_limit)
         {
-            OSSleepTicks(OSMillisecondsToTicks(1));
-            stat_waits++;
+            for (int i = 0; i < 50 && playing && !output_stalled && queued() + BLOCK > MAX_QUEUED; i++)
+            {
+                OSSleepTicks(OSMillisecondsToTicks(1));
+                stat_waits++;
+            }
         }
         if (queued() + BLOCK > MAX_QUEUED)
         {

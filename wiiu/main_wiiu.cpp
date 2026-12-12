@@ -65,6 +65,8 @@ int wiiu_picker_vmu_mode(const char *home);
 void wiiu_gx2_set_render_width(int width);   // present_gx2.cpp
 void wiiu_gx2_set_vmu_mode(int mode);        // present_gx2.cpp
 extern float wiiu_audio_min_speed;          // audio_wiiu.cpp
+extern bool wiiu_audio_fps_limit;           // audio_wiiu.cpp
+extern "C" unsigned wiiu_bios_crc32();      // picker_wiiu.cpp
 static bool rt_width_set;                    // wiiu.cfg set rt_width: it wins over the picker's option
 void wiiu_kpad_init();
 extern volatile const char *wiiu_gx2_stage;
@@ -785,9 +787,12 @@ void wiiu_save_session_report(const char *type, const char *reason)
 {
     const int secs = s_emu_start_time ? (int)OSTicksToSeconds(OSGetSystemTime() - s_emu_start_time) : 0;
     const std::string gname = wiiu_game_name(selectedFilePath);
+    const char *ext = strrchr(selectedFilePath, '.');
+    const char *fmt = (selectedFilePath[0] && ext && ext[1]) ? ext : "none";
     wiiu_report_save(type, reason, gname.c_str(), (u32)next_pc, secs, wiiu_renders, wiiu_vblanks,
                      wiiu_rt_width, g_fastmem_preset, g_gdrom_delay, g_cable_preset,
-                     g_frameskip_preset, g_render_delay_preset);
+                     g_frameskip_preset, g_render_delay_preset,
+                     fmt, (uint32_t)wiiu_bios_crc32(), wiiu_audio_fps_limit ? 1 : 0);
 }
 
 int wiiu_crash_guard = 1;
@@ -1104,12 +1109,12 @@ static int app_main()
         wiiu_picker_extra_options(home, &g_ratio_preset, &g_cable_preset, &g_frameskip_preset, &g_render_delay_preset);
         const int vmu_mode = wiiu_picker_vmu_mode(home);
         wiiu_gx2_set_vmu_mode(vmu_mode);
-        printf("[wiiu] options: fastmem %d%s, light gun %s%s, 3D %dx%d%s, sound when slow: %s, ratio: %d, cable: %d, fskip: %d, rdelay: %d, vmu: %d\n",
+        printf("[wiiu] options: fastmem %d%s, light gun %s%s, 3D %dx%d%s, sound when slow: %s, ratio: %d, cable: %d, fskip: %d, rdelay: %d, vmu: %d, fps_limit: %d\n",
                g_fastmem_preset, fastmem >= 0 ? " (wiiu.cfg)" : "", g_controller_type == 1 ? "on" : "off",
                controller_type_set ? " (wiiu.cfg)" : "", rt_width_set ? wiiu_rt_width : opt_width,
                (rt_width_set ? wiiu_rt_width : opt_width) * 3 / 4, rt_width_set ? " (wiiu.cfg)" : "",
                opt_keep_pitch ? "keeps pitch" : "slows down", g_ratio_preset, g_cable_preset, g_frameskip_preset,
-               g_render_delay_preset, vmu_mode);
+               g_render_delay_preset, vmu_mode, wiiu_audio_fps_limit ? 1 : 0);
     }
     printf("[wiiu] file '%s'\n", selectedFilePath);
 
