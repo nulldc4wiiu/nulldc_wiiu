@@ -31,7 +31,7 @@
 
 ## Support
 
-`nullDC4WiiU` is and will always remain 100% free and open source (based on SKMP & BenoitAdam's `nullDC4Wii`, with the native Wii U core by `perfcrash`).
+`nullDC4WiiU` is and will always remain 100% free and open source (based on SKMP & BenoitAdam's `nullDC4Wii`; `perfcrash` ported NullDC to the WiiU).
 
 If my releases, console testing, guides, or community support helped you enjoy Dreamcast on Wii U and you'd like to support my maintenance work voluntarily:
 
@@ -225,7 +225,7 @@ README-Wii.md - Original nullDC4Wii README kept for reference (Wii only, not Wii
 
 ## Credits & License
 
-Core Wii U Port & Engine: perfcrash26
+Wii U Port: perfcrash26
 
 GamePad VMU, UI Enhancements, Release Management & Wiki: ClaudiWolf2056
 

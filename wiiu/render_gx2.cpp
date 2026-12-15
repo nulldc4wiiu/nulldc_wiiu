@@ -520,12 +520,14 @@ void ResetRenderer(bool Manual) { TileAccel.Reset(Manual); }
 bool ThreadStart() { return true; }
 void ThreadEnd() {}
 void wiiu_emu_safe_point();
+void wiiu_cheats_vblank();
 void VBlank()
 {
     ta_sync();   // the status line's store queue count stays at most a frame behind
     wiiu_vblanks++;
     wiiu_fb_capture();
     wiiu_emu_safe_point();
+    wiiu_cheats_vblank();
 #ifdef WIIU_INSTRUMENT
     {
         void wiiu_state_trace_vblank();   // state_wiiu.cpp: state_trace=N

@@ -20,6 +20,7 @@
 
 #include "version_wiiu.h"
 #include "updater_wiiu.h"
+#include "cheats_wiiu.h"
 #include "updates_ui_wiiu.h"
 
 void wiiu_gx2_show_ui(const u32 *px, u32 w, u32 h);
@@ -637,7 +638,7 @@ void draw_header_status(u32 *px)
     UpdaterInfo uinfo;
     wiiu_updater_get(&uinfo);
     const bool unread_news = uinfo.has_notice && (s_last_notice_seen != uinfo.notice_id);
-    const char *ub_txt = uinfo.update_available ? "+ UPDATE!" : (unread_news ? "+ NEWS" : "+ Updates");
+    const char *ub_txt = uinfo.update_available ? "+ UPDATE!" : (unread_news ? "+ NEWS" : "+ Cheats / Updates");
     const u32 ub_bg = uinfo.update_available ? WARN_BG : (unread_news ? ROW_SEL : CARD_BG);
     const u32 ub_fg = uinfo.update_available ? ACCENT_ORANGE : (unread_news ? OK_COL : DIM);
     s_upd_badge_x = MARGIN + 26 + tw + vb_w + 10;
@@ -1454,8 +1455,14 @@ void wiiu_picker_options(const char *home, bool *fastmem, bool *lightgun, int *r
     *lightgun = picker_core_option(1) == 1;   // off_on: index 1 is "on"
     *render_width = picker_core_option(2) == 1 ? 640 : 960;
     *keep_pitch = picker_core_option(3) == 1;
-    wiiu_pad_shift = picker_core_option(16) == 1;       // off_on: index 1 is "on"
-    wiiu_audio_fps_limit = picker_core_option(17) == 0; // 0: audio sync, 1: off (unlocked)
+    auto opt_by_key = [](const char *key, int def_val) {
+        for (int i = 0; i < options_count(); i++)
+            if (strcmp(options[i].key, key) == 0)
+                return picker_core_option(i);
+        return def_val;
+    };
+    wiiu_pad_shift = opt_by_key("pad1_p2", 0) == 1;       // off_on: index 1 is "on"
+    wiiu_audio_fps_limit = opt_by_key("fps_limit", 0) == 0; // 0: audio sync (default), 1: off (unlocked)
 }
 
 void wiiu_picker_extra_options(const char *home, int *ratio, int *cable, int *frameskip, int *render_delay)
@@ -1778,6 +1785,353 @@ static int profiles_and_reset_modal(std::vector<u32> &px)
     return 0;
 }
 
+static void modal_present_menu(std::vector<u32> &px, const char *title,
+                               const char *const *rows, int n, int sel, const char *help)
+{
+    wiiu_menu_draw(px.data(), title, rows, n, sel, help);
+    for (u32 i = 0; i < W * H; i++)
+        px[i] |= 0xFF;
+    wiiu_gx2_show_ui(px.data(), W, H);
+}
+
+static int online_hub_choice(std::vector<u32> &px, bool prioritize_updates)
+{
+    const char *rows[3] = {
+        prioritize_updates ? "Updates & Community News  [NEW!]" : "Updates & Community News",
+        "Download Cheats for My Catalog (A-Z)",
+        "Back"
+    };
+    const char *helps[3] = {
+        "Check for new nullDC4WiiU releases, read community notices, and react.",
+        "Scan your local Dreamcast games (A-Z) and download region-safe .cht cheats over Wi-Fi (all start OFF).",
+        "Return to the game list."
+    };
+    int sel = prioritize_updates ? 0 : 1;
+    int drawn = -1;
+    u32 prev = ~0u;
+    for (;;)
+    {
+        if (drawn != sel)
+        {
+            modal_present_menu(px, "Online: Updates & Cheats", rows, 3, sel, helps[sel]);
+            drawn = sel;
+        }
+        wiiu_gx2_frame();
+        const u32 cur = read_buttons();
+        const u32 pressed = cur & ~prev;
+        prev = cur;
+        if (pressed & (PICKER_BTN_BACK | PICKER_BTN_QUIT_COMBO))
+            return 0;
+        if (pressed & PICKER_BTN_UP)
+            sel = (sel + 2) % 3;
+        else if (pressed & PICKER_BTN_DOWN)
+            sel = (sel + 1) % 3;
+        else if (pressed & PICKER_BTN_ACCEPT)
+        {
+            if (sel == 0) return 2;   // Updates & News
+            if (sel == 1) return 1;   // Cheats Catalog
+            return 0;
+        }
+    }
+}
+
+static void cheats_catalog_modal(std::vector<u32> &px)
+{
+    std::vector<std::pair<std::string, std::string>> local_games;
+    const int n_entries = picker_core_view()->count;
+    for (int i = 0; i < n_entries; i++)
+    {
+        const picker_entry *e = picker_core_entry(i);
+        if (e && e->path && e->path[0])
+            local_games.emplace_back(e->name ? e->name : "", e->path);
+    }
+
+    if (local_games.empty())
+    {
+        const char *rows[1] = { "Back" };
+        modal_present_menu(px, "Cheats for My Catalog (A-Z)", rows, 1, 0,
+                           "No Dreamcast games found on your SD card to match against the cheats database.");
+        u32 prev = ~0u;
+        for (;;)
+        {
+            wiiu_gx2_frame();
+            const u32 cur = read_buttons();
+            const u32 pressed = cur & ~prev;
+            prev = cur;
+            if (pressed & (PICKER_BTN_ACCEPT | PICKER_BTN_BACK | PICKER_BTN_QUIT_COMBO))
+                return;
+        }
+    }
+
+    std::vector<std::string> remote_index;
+    char err[160] = "";
+    for (;;)
+    {
+        const char *busy[1] = { "Fetching online cheats catalog..." };
+        modal_present_menu(px, "Cheats for My Catalog (A-Z)", busy, 1, 0,
+                           "Connecting to nullDC4WiiU cheats server over Wi-Fi (max 10 seconds)...");
+        wiiu_gx2_frame();
+
+        if (wiiu_cheats_fetch_index(remote_index, err, sizeof(err)))
+            break;
+
+        const char *err_rows[2] = { "Retry connection", "Back" };
+        int esel = 0, edrawn = -1;
+        u32 prev = ~0u;
+        std::string ehelp = std::string("Could not load online cheats index: ") + (err[0] ? err : "Offline");
+        bool retry = false;
+        for (;;)
+        {
+            if (edrawn != esel)
+            {
+                modal_present_menu(px, "Cheats for My Catalog (A-Z)", err_rows, 2, esel, ehelp.c_str());
+                edrawn = esel;
+            }
+            wiiu_gx2_frame();
+            const u32 cur = read_buttons();
+            const u32 pressed = cur & ~prev;
+            prev = cur;
+            if (pressed & (PICKER_BTN_BACK | PICKER_BTN_QUIT_COMBO))
+                return;
+            if (pressed & (PICKER_BTN_UP | PICKER_BTN_DOWN))
+                esel ^= 1;
+            else if (pressed & PICKER_BTN_ACCEPT)
+            {
+                if (esel == 0) { retry = true; break; }
+                return;
+            }
+        }
+        if (!retry)
+            return;
+    }
+
+    std::vector<CheatCatalogMatch> matches = wiiu_cheats_match_catalog(local_games, remote_index);
+    constexpr int PER_PAGE = 7;
+    int page = 0, sel = 0;
+    bool dirty = true;
+    std::string status_banner;
+    u32 prev = ~0u;
+
+    for (;;)
+    {
+        int matched_total = 0, missing_total = 0;
+        for (const auto &m : matches)
+        {
+            if (!m.remote_file.empty())
+            {
+                matched_total++;
+                if (!m.has_local) missing_total++;
+            }
+        }
+
+        const int total = (int)matches.size();
+        const int pages = (total + PER_PAGE - 1) / PER_PAGE;
+        if (page >= pages) page = 0;
+        const int start = page * PER_PAGE;
+        const int shown = (total - start > PER_PAGE) ? PER_PAGE : (total - start);
+
+        std::vector<std::string> str_rows;
+        std::vector<std::string> helps;
+        int dl_all_row = -1;
+        if (missing_total > 0)
+        {
+            dl_all_row = (int)str_rows.size();
+            str_rows.push_back("Download ALL missing cheats (" + std::to_string(missing_total) + " games)");
+            helps.push_back(status_banner.empty()
+                ? ("Matched " + std::to_string(matched_total) + "/" + std::to_string(total) +
+                   " local games against " + std::to_string(remote_index.size()) + " DB titles. All cheats start OFF.")
+                : status_banner);
+        }
+
+        const int first_game_row = (int)str_rows.size();
+        for (int i = 0; i < shown; i++)
+        {
+            const CheatCatalogMatch &m = matches[start + i];
+            std::string tag = "[--]  ";
+            std::string rev_badge;
+            std::string rev_hint;
+            if (m.remote_files.size() > 1)
+            {
+                rev_badge = "  [Rev " + std::to_string(m.selected_idx + 1) + "/" +
+                            std::to_string(m.remote_files.size()) + "]";
+                rev_hint = " | Left/Right: switch rev";
+            }
+            std::string help;
+            if (!m.remote_file.empty() && !m.has_local)
+            {
+                tag = "[NEW] ";
+                help = "File: " + m.remote_file + rev_hint + " | A: download (all OFF).";
+            }
+            else if (!m.remote_file.empty() && m.has_local)
+            {
+                tag = "[OK]  ";
+                help = "On SD. File: " + m.remote_file + rev_hint + " | A: overwrite with selected rev (all OFF).";
+            }
+            else if (m.has_local)
+            {
+                tag = "[SD]  ";
+                help = "Custom .cht already on SD. No online match for this title/region.";
+            }
+            else
+            {
+                help = "No region-safe cheat match in DB (" + std::to_string(remote_index.size()) + " titles checked).";
+            }
+            if (!status_banner.empty())
+                help = status_banner + "  |  " + help;
+            str_rows.push_back(tag + m.local_name + rev_badge);
+            helps.push_back(help);
+        }
+
+        int page_row = -1;
+        if (pages > 1)
+        {
+            page_row = (int)str_rows.size();
+            str_rows.push_back("Next page (" + std::to_string(page + 1) + "/" + std::to_string(pages) + ")  [L/R]");
+            helps.push_back("Browse your catalog alphabetically (A-Z). You can also use L / R.");
+        }
+
+        const int back_row = (int)str_rows.size();
+        str_rows.push_back("Back");
+        helps.push_back("Return to the game list. Toggle downloaded cheats in-game via HOME (or A + + + -) -> Cheats.");
+
+        const int n_rows = (int)str_rows.size();
+        if (sel >= n_rows) sel = n_rows - 1;
+        if (sel < 0) sel = 0;
+
+        if (dirty)
+        {
+            std::vector<const char *> ptrs;
+            ptrs.reserve(n_rows);
+            for (const auto &s : str_rows) ptrs.push_back(s.c_str());
+            const std::string title = "Cheats Catalog A-Z (" + std::to_string(matched_total) + "/" +
+                                      std::to_string(total) + " matched)";
+            modal_present_menu(px, title.c_str(), ptrs.data(), n_rows, sel, helps[sel].c_str());
+            dirty = false;
+        }
+
+        wiiu_gx2_frame();
+        const u32 cur = read_buttons();
+        const u32 pressed = cur & ~prev;
+        prev = cur;
+
+        if (pressed & (PICKER_BTN_BACK | PICKER_BTN_QUIT_COMBO))
+            return;
+        if (pressed & PICKER_BTN_UP)
+        {
+            sel = (sel + n_rows - 1) % n_rows;
+            dirty = true;
+        }
+        else if (pressed & PICKER_BTN_DOWN)
+        {
+            sel = (sel + 1) % n_rows;
+            dirty = true;
+        }
+        else if (pages > 1 && (pressed & PICKER_BTN_PAGE_DOWN))
+        {
+            page = (page + 1) % pages;
+            sel = 0;
+            dirty = true;
+        }
+        else if (pages > 1 && (pressed & PICKER_BTN_PAGE_UP))
+        {
+            page = (page + pages - 1) % pages;
+            sel = 0;
+            dirty = true;
+        }
+        else if ((pressed & (PICKER_BTN_GAME_CFG | PICKER_BTN_PREV)) &&
+                 sel >= first_game_row && sel < first_game_row + shown)
+        {
+            CheatCatalogMatch &m = matches[start + (sel - first_game_row)];
+            if (m.remote_files.size() > 1)
+            {
+                const int nrev = (int)m.remote_files.size();
+                if (pressed & PICKER_BTN_GAME_CFG)
+                    m.selected_idx = (m.selected_idx + 1) % nrev;
+                else
+                    m.selected_idx = (m.selected_idx + nrev - 1) % nrev;
+                m.remote_file = m.remote_files[m.selected_idx];
+                status_banner.clear();
+                dirty = true;
+            }
+        }
+        else if (pressed & PICKER_BTN_ACCEPT)
+        {
+            if (sel == back_row)
+                return;
+            if (sel == page_row)
+            {
+                page = (page + 1) % pages;
+                sel = 0;
+                dirty = true;
+                continue;
+            }
+            if (sel == dl_all_row)
+            {
+                int ok = 0, fail = 0, step = 0;
+                for (auto &m : matches)
+                {
+                    if (m.remote_file.empty() || m.has_local)
+                        continue;
+                    step++;
+                    const std::string line = "Downloading " + std::to_string(step) + "/" +
+                                             std::to_string(missing_total) + ": " + m.local_name;
+                    const char *busy[1] = { line.c_str() };
+                    modal_present_menu(px, "Downloading Cheats...", busy, 1, 0,
+                                       ("File: " + m.remote_file + " (saving with all cheats OFF)").c_str());
+                    wiiu_gx2_frame();
+
+                    int cnt = 0;
+                    char msg[160] = "";
+                    if (wiiu_cheats_download_file(m.remote_file, m.local_name, &cnt, msg, sizeof(msg)))
+                    {
+                        m.has_local = true;
+                        ok++;
+                    }
+                    else
+                    {
+                        fail++;
+                    }
+                }
+                status_banner = "Downloaded " + std::to_string(ok) + " cheat file(s)" +
+                                (fail > 0 ? (", " + std::to_string(fail) + " failed") : " (all cheats OFF)");
+                sel = 0;
+                prev = ~0u;
+                dirty = true;
+                continue;
+            }
+            if (sel >= first_game_row && sel < first_game_row + shown)
+            {
+                CheatCatalogMatch &m = matches[start + (sel - first_game_row)];
+                if (m.remote_file.empty())
+                {
+                    status_banner = "No compatible online cheats for " + m.local_name;
+                    dirty = true;
+                    continue;
+                }
+                const std::string line = "Downloading: " + m.local_name;
+                const char *busy[1] = { line.c_str() };
+                modal_present_menu(px, "Downloading Cheats...", busy, 1, 0,
+                                   ("Source: " + m.remote_file).c_str());
+                wiiu_gx2_frame();
+
+                int cnt = 0;
+                char msg[160] = "";
+                if (wiiu_cheats_download_file(m.remote_file, m.local_name, &cnt, msg, sizeof(msg)))
+                {
+                    m.has_local = true;
+                    status_banner = m.local_name + ": " + msg;
+                }
+                else
+                {
+                    status_banner = m.local_name + ": " + (msg[0] ? msg : "Download failed");
+                }
+                prev = ~0u;
+                dirty = true;
+            }
+        }
+    }
+}
+
 static void game_settings_modal(std::vector<u32> &px, const picker_entry *e)
 {
     if (!e || !e->path || !e->path[0])
@@ -2010,8 +2364,18 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
         {
             s_plus_tapped = false;
             bool quit_after_update = false;
-            wiiu_updates_modal(px.data(), &quit_after_update);
-            s_last_notice_seen = wiiu_settings_get(wiiu_config_path(), "last_notice_id");
+            UpdaterInfo uinfo_now;
+            wiiu_updater_get(&uinfo_now);
+            const bool prio_upd = uinfo_now.update_available ||
+                                  (uinfo_now.has_notice && s_last_notice_seen != uinfo_now.notice_id);
+            const int hub_act = online_hub_choice(px, prio_upd);
+            if (hub_act == 1)
+                cheats_catalog_modal(px);
+            else if (hub_act == 2)
+            {
+                wiiu_updates_modal(px.data(), &quit_after_update);
+                s_last_notice_seen = wiiu_settings_get(wiiu_config_path(), "last_notice_id");
+            }
             if (quit_after_update)
             {
                 chosen = false;

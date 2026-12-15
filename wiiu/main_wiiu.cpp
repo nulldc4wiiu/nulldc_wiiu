@@ -44,6 +44,7 @@
 #include "dc/sh4/rec_v2/ngen.h"
 #include "wiiu_codegen.h"
 #include "report_wiiu.h"
+#include "cheats_wiiu.h"
 
 #define NULLDC_HOME "fs:/vol/external01/wiiu/nulldc/"
 static const char home[] = NULLDC_HOME;   // the BIOS files (data/) and relative file= paths
@@ -1168,6 +1169,7 @@ static int app_main()
     {
         void wiiu_remap_load();   // remap_wiiu.cpp: the remapping settings, this game's over all games'
         wiiu_remap_load();
+        wiiu_cheats_load(selectedFilePath);
     }
     while (wiiu_app_running())
     {
@@ -1210,6 +1212,7 @@ static int app_main()
         }
         if (!done && (!emu_running || exit_requested_by_core))
         {
+            wiiu_cheats_unload();
             done = true;
             log_each_line = true;
             write_summary(seconds);

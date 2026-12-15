@@ -21,6 +21,7 @@
 #include <string>
 #include <stdint.h>
 #include "report_wiiu.h"
+#include "cheats_wiiu.h"
 
 void wiiu_save_session_report(const char *type, const char *reason);   // main_wiiu.cpp
 extern "C" bool wiiu_home_held();                                   // ogc_compat.cpp
@@ -88,6 +89,10 @@ int wiiu_home_menu = 1;   // this menu owns HOME (on by default; home_menu=0: HO
 int wiiu_fast_forward = 1, wiiu_ffwd = 2;
 extern "C" { volatile int wiiu_ffwd_active; }
 static bool ffwd_latched;
+static bool fps_counter_on = false;
+extern uint32_t wiiu_vblanks;
+extern uint32_t wiiu_renders;
+
 static std::string label_now;   // the label on screen ("" none); the menu's own overlay resets it
 static bool owns_home, hbm_open;
 #ifdef WIIU_INSTRUMENT
@@ -427,6 +432,8 @@ static void quick_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, bool *
             lines.push_back(std::string("1st pad as Player 2:  ") + (wiiu_pad_shift ? "on" : "off"));
             ids.push_back(4);
         }
+        lines.push_back(std::string("FPS counter:  ") + (fps_counter_on ? "on" : "off"));
+        ids.push_back(5);
         if (lines.empty())
         {
             lines.push_back("Nothing here with these settings (fast_forward, rumble, the light gun)");
@@ -441,7 +448,8 @@ static void quick_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, bool *
             "How fast fast-forward runs. Dreamcast games mostly can't go far past 2x on the Wii U.",
             "The light gun's aim marks for the Wii Remotes (red gun 1, blue gun 2). Touch aims show none.",
             "The motors of the GamePad and the Pro Controllers, for games that use the Puru Puru (Jump) Pack.",
-            "Off: GamePad and 1st controller share Player 1. On: GamePad is Player 1 and 1st controller becomes Player 2 (2nd=P3, 3rd=P4)." };
+            "Off: GamePad and 1st controller share Player 1. On: GamePad is Player 1 and 1st controller becomes Player 2 (2nd=P3, 3rd=P4).",
+            "Shows a live FPS / VPS counter on screen (updates twice per second, off by default)." };
         const int r = run_page(px, w, h, (int)rows.size(), sel, [&](uint32_t *p, int s) {
             wiiu_menu_draw(p, "Quick settings (for this run)", rows.data(), (int)rows.size(), s,
                            ids[s] >= 0 ? help[ids[s]] : "B: back.");
@@ -458,6 +466,9 @@ static void quick_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, bool *
         case 4:
             wiiu_pad_shift = !wiiu_pad_shift;
             wiiu_rumble_stop();
+            break;
+        case 5:
+            fps_counter_on = !fps_counter_on;
             break;
         }
         printf("[home] quick: %s\n", lines[r].c_str());
@@ -655,12 +666,140 @@ static void report_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, bool 
 }
 
 // the menu: returns what the main loop should do (1 the game list, 2 the Wii U Menu, 3 restart the game)
-enum { ROW_RESUME, ROW_STATES, ROW_DISC, ROW_QUICK, ROW_REMAP, ROW_GAME_SETTINGS, ROW_ALL_SETTINGS, ROW_REPORT, ROW_RESTART, ROW_PICKER, ROW_QUIT };
+static void cheats_page(std::vector<uint32_t> &px, uint32_t w, uint32_t h, bool *home)
+{
+    constexpr int PER_PAGE = 8;
+    int page = 0, sel = 0;
+    std::string status_msg;
+
+    for (;;)
+    {
+        const int total = wiiu_cheats_count();
+        const int active = wiiu_cheats_active_count();
+        const std::string title = "Cheats  |  " + std::string(wiiu_cheats_game_title());
+
+        if (total == 0)
+        {
+            const char *const rows[] = { "Download cheats for this game (Wi-Fi)", "Reload .cht from SD", "Back" };
+            std::string help = status_msg.empty()
+                ? ("No .cht file yet. Download compatible cheats over Wi-Fi (all start OFF) or place " +
+                   std::string(wiiu_cheats_game_title()) + ".cht in sd:/wiiu/nulldc/cheats/")
+                : status_msg;
+            const int r = run_page(px, w, h, 3, sel, [&](uint32_t *p, int s) {
+                wiiu_menu_draw(p, title.c_str(), rows, 3, s, help.c_str());
+            }, home);
+            if (r < 0 || r == 2)
+                return;
+            sel = r;
+            if (r == 0)
+            {
+                const char *const busy[] = { "Searching online cheats database..." };
+                wiiu_menu_draw(px.data(), title.c_str(), busy, 1, 0, "Connecting via Wi-Fi (max 10 seconds)...");
+                wiiu_gx2_show_menu(px.data(), w, h);
+                wiiu_gx2_frame();
+                char msg[160] = "";
+                wiiu_cheats_download_for_current(msg, sizeof(msg));
+                status_msg = msg;
+                sel = 0;
+            }
+            else
+            {
+                wiiu_cheats_reload();
+                status_msg = wiiu_cheats_count() > 0 ? "Cheats loaded from SD!" : "Still no .cht file found for this game.";
+            }
+            continue;
+        }
+
+        const int pages = (total + PER_PAGE - 1) / PER_PAGE;
+        if (page >= pages) page = 0;
+        const int start = page * PER_PAGE;
+        const int shown = (total - start > PER_PAGE) ? PER_PAGE : (total - start);
+
+        std::vector<std::string> str_rows;
+        std::vector<std::string> helps;
+        for (int i = 0; i < shown; i++)
+        {
+            const int idx = start + i;
+            const bool on = wiiu_cheats_enabled(idx);
+            str_rows.push_back(std::string(on ? "[ON]  " : "[OFF] ") + wiiu_cheats_desc(idx));
+            std::string ch = "Active: " + std::to_string(active) + "/" + std::to_string(total) +
+                             " | A: toggle (auto-saved) | Code: " + wiiu_cheats_code_preview(idx);
+            if (!status_msg.empty())
+                ch = status_msg + " | " + ch;
+            helps.push_back(ch);
+        }
+        int page_row = -1;
+        if (pages > 1)
+        {
+            page_row = (int)str_rows.size();
+            str_rows.push_back("Next page (" + std::to_string(page + 1) + "/" + std::to_string(pages) + ")");
+            helps.push_back("Press A to view the next page of cheats for this game.");
+        }
+        const int switch_rev_row = (int)str_rows.size();
+        str_rows.push_back("Switch cheat revision (Wi-Fi)");
+        {
+            const char *src = wiiu_cheats_source_name();
+            std::string rh = !status_msg.empty()
+                ? status_msg
+                : (src && src[0]
+                    ? (std::string("Current: ") + src + " | Press A to try another revision.")
+                    : "Download another online revision (e.g. v1.0 vs Rev A) if cheats do not apply.");
+            helps.push_back(rh);
+        }
+        const int off_all_row = (int)str_rows.size();
+        str_rows.push_back("Disable all cheats");
+        helps.push_back("Turns off every active cheat and restores original RAM bytes.");
+        const int back_row = (int)str_rows.size();
+        str_rows.push_back("Back");
+        helps.push_back("Return to the HOME menu (active cheats apply immediately on resume).");
+
+        std::vector<const char *> ptrs;
+        ptrs.reserve(str_rows.size());
+        for (const auto &s : str_rows)
+            ptrs.push_back(s.c_str());
+
+        if (sel >= (int)ptrs.size()) sel = 0;
+        const int r = run_page(px, w, h, (int)ptrs.size(), sel, [&](uint32_t *p, int s) {
+            wiiu_menu_draw(p, title.c_str(), ptrs.data(), (int)ptrs.size(), s, helps[s].c_str());
+        }, home);
+        if (r < 0 || r == back_row)
+            return;
+        sel = r;
+        if (r < shown)
+        {
+            wiiu_cheats_toggle(start + r);
+            status_msg.clear();
+        }
+        else if (r == switch_rev_row)
+        {
+            const char *const busy[] = { "Switching cheat revision (Wi-Fi)..." };
+            wiiu_menu_draw(px.data(), title.c_str(), busy, 1, 0,
+                           "Checking online DB for another revision of this game...");
+            wiiu_gx2_show_menu(px.data(), w, h);
+            wiiu_gx2_frame();
+            char msg[160] = "";
+            wiiu_cheats_switch_revision_for_current(msg, sizeof(msg));
+            status_msg = msg;
+            page = 0;
+            sel = 0;
+        }
+        else if (r == page_row)
+        {
+            page = (page + 1) % pages;
+            sel = 0;
+        }
+        else if (r == off_all_row)
+            wiiu_cheats_disable_all();
+    }
+}
+
+enum { ROW_RESUME, ROW_STATES, ROW_DISC, ROW_CHEATS, ROW_QUICK, ROW_REMAP, ROW_GAME_SETTINGS, ROW_ALL_SETTINGS, ROW_REPORT, ROW_RESTART, ROW_PICKER, ROW_QUIT };
 static int run_menu()
 {
     struct Row { int id; const char *label, *help; };
     std::vector<Row> rows = {
         { ROW_RESUME, "Resume", "Back to the game. B or HOME does the same; HOME held opens the Wii U HOME Menu." },
+        { ROW_CHEATS, "Cheats", "Enable or disable per-game CodeBreaker / .cht cheats (applied live, auto-saved)." },
         { ROW_QUICK, "Quick settings", "Fast-forward, crosshairs, rumble: changes that apply at once, for this run." },
         { ROW_REMAP, "Remap buttons", "Which Dreamcast button each GamePad, Classic or Pro Controller button is; turbo." },
         { ROW_GAME_SETTINGS, "Settings for this game",
@@ -719,6 +858,13 @@ static int run_menu()
         if (id == ROW_REMAP)
         {
             remap_page(px, w, h, &home);
+            if (home)
+                break;
+            continue;
+        }
+        if (id == ROW_CHEATS)
+        {
+            cheats_page(px, w, h, &home);
             if (home)
                 break;
             continue;
@@ -871,6 +1017,48 @@ void wiiu_overlay_tick()
     std::string want;
     if (active)
         want = active == 99 ? ">> Fast-forward" : active == 2 ? ">> Fast-forward 2x" : ">> Fast-forward 3x";
+    static OSTime fps_t0 = 0;
+    static uint32_t fps_r0 = 0, fps_v0 = 0;
+    static int fps_val = -1, vps_val = -1;
+    if (fps_counter_on)
+    {
+        const uint32_t r_now = (uint32_t)wiiu_renders;
+        const uint32_t v_now = (uint32_t)wiiu_vblanks;
+        if (!fps_t0 || r_now < fps_r0 || v_now < fps_v0)
+        {
+            fps_t0 = now;
+            fps_r0 = r_now;
+            fps_v0 = v_now;
+            fps_val = -1;
+            vps_val = -1;
+        }
+        else
+        {
+            const uint64_t dt_ms = (uint64_t)OSTicksToMilliseconds(now - fps_t0);
+            if (dt_ms >= 500)
+            {
+                fps_val = (int)(((uint64_t)(r_now - fps_r0) * 1000ULL + dt_ms / 2) / dt_ms);
+                vps_val = (int)(((uint64_t)(v_now - fps_v0) * 1000ULL + dt_ms / 2) / dt_ms);
+                fps_t0 = now;
+                fps_r0 = r_now;
+                fps_v0 = v_now;
+            }
+        }
+        char fbuf[40];
+        if (fps_val < 0)
+            snprintf(fbuf, sizeof(fbuf), "FPS -- | VPS --");
+        else
+            snprintf(fbuf, sizeof(fbuf), "FPS %d | VPS %d", fps_val, vps_val);
+        if (!want.empty())
+            want += "  |  ";
+        want += fbuf;
+    }
+    else
+    {
+        fps_t0 = 0;
+        fps_val = -1;
+        vps_val = -1;
+    }
     if (want == label_now)
         return;
     label_now = want;

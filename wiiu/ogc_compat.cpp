@@ -226,9 +226,19 @@ s16 WiiDRC_lStickY() { return drc_ly; }
 // the buttons the core sees, for the log when it asks to exit (main_wiiu.cpp)
 // the HOME menu (home_menu_wiiu.cpp): HOME held on the GamePad, a Wii Remote, or a Classic or Pro Controller (its
 // HOME in the extension bits), as the emulator thread last read them
+static inline bool home_combo_held()
+{
+    const u32 drc_combo = WIIDRC_BUTTON_PLUS | WIIDRC_BUTTON_MINUS | WIIDRC_BUTTON_A;
+    if ((drc_buttons & drc_combo) == drc_combo)
+        return true;
+    for (int c = 0; c < 4; c++)
+        if ((wpad_held[c] & (0x1410u << 16)) == (0x1410u << 16))   // Classic/Pro +, - and A
+            return true;
+    return false;
+}
 extern "C" bool wiiu_home_held()
 {
-    if (drc_home)
+    if (drc_home || home_combo_held())
         return true;
     for (int c = 0; c < 4; c++)
         if (wpad_held[c] & (0x0080u | (0x0800u << 16)))   // HOME: 0x0080 in the libogc core bits (kpad_wiiu.cpp), Classic and Pro HOME (0x0800) in the extension
@@ -249,6 +259,8 @@ extern "C" bool wiiu_ffwd_held()
 // + and − held together on the GamePad, a Classic or a Pro Controller: the quit combo (fast-forward stays off)
 extern "C" bool wiiu_quit_combo_held()
 {
+    if (home_combo_held())
+        return false;
     const u32 both = WIIDRC_BUTTON_MINUS | WIIDRC_BUTTON_PLUS;
     if ((drc_buttons & both) == both)
         return true;
