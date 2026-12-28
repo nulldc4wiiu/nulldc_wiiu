@@ -1,3 +1,8 @@
+#include <coreinit/dynload.h>
+#include <vector>
+#include <strings.h>
+#include <errno.h>
+#include <dirent.h>
 #include "updater_wiiu.h"
 #include "version_wiiu.h"
 
@@ -284,13 +289,131 @@ void wiiu_updater_get(UpdaterInfo *out)
     OSUnlockMutex(&s_lock);
 }
 
+static bool has_ci_substr(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !*needle) return false;
+    const size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++)
+        if (strncasecmp(p, needle, nl) == 0)
+            return true;
+    return false;
+}
+
+static bool ends_with_ci(const char *s, const char *suf)
+{
+    const size_t sl = strlen(s), fl = strlen(suf);
+    return sl >= fl && strcasecmp(s + sl - fl, suf) == 0;
+}
+
+static bool copy_file_exact(const char *src_path, const char *dst_path, int *err_out)
+{
+    if (err_out) *err_out = 0;
+    FILE *in = fopen(src_path, "rb");
+    if (!in) { if (err_out) *err_out = errno; return false; }
+    FILE *out = fopen(dst_path, "wb");
+    if (!out)
+    {
+        if (err_out) *err_out = errno;
+        fclose(in);
+        return false;
+    }
+    std::vector<uint8_t> buf(64 * 1024);
+    bool ok = true;
+    for (;;)
+    {
+        const size_t n = fread(buf.data(), 1, buf.size(), in);
+        if (n > 0)
+        {
+            if (fwrite(buf.data(), 1, n, out) != n)
+            {
+                if (err_out) *err_out = errno;
+                ok = false;
+                break;
+            }
+        }
+        if (n < buf.size())
+        {
+            if (ferror(in)) { if (err_out) *err_out = errno; ok = false; }
+            break;
+        }
+    }
+    if (ok && fflush(out) != 0) { if (err_out) *err_out = errno; ok = false; }
+    if (fclose(out) != 0 && ok) { if (err_out) *err_out = errno; ok = false; }
+    fclose(in);
+    return ok;
+}
+
+// Direct dynamic wrapper for Aroma's RPXLoadingModule (no external librpxloader.a needed)
+static OSDynLoad_Module s_rpx_mod = nullptr;
+static uint32_t s_rpx_api_ver = 0;
+static bool s_rpx_inited = false;
+static int32_t (*s_rl_get_ver)(uint32_t *) = nullptr;
+static int32_t (*s_rl_unmount)() = nullptr;
+static int32_t (*s_rl_get_path)(char *, uint32_t) = nullptr;
+
+static bool rpx_loader_init()
+{
+    if (s_rpx_inited)
+        return s_rpx_mod != nullptr && s_rpx_api_ver >= 1;
+    s_rpx_inited = true;
+    if (OSDynLoad_Acquire("homebrew_rpx_loader", &s_rpx_mod) != OS_DYNLOAD_OK || !s_rpx_mod)
+    {
+        s_rpx_mod = nullptr;
+        return false;
+    }
+    if (OSDynLoad_FindExport(s_rpx_mod, OS_DYNLOAD_EXPORT_FUNC, "RL_GetVersion", (void **)&s_rl_get_ver) != OS_DYNLOAD_OK ||
+        !s_rl_get_ver || s_rl_get_ver(&s_rpx_api_ver) != 0)
+    {
+        s_rpx_api_ver = 0;
+        return false;
+    }
+    OSDynLoad_FindExport(s_rpx_mod, OS_DYNLOAD_EXPORT_FUNC, "RL_UnmountCurrentRunningBundle", (void **)&s_rl_unmount);
+    OSDynLoad_FindExport(s_rpx_mod, OS_DYNLOAD_EXPORT_FUNC, "RL_GetPathOfRunningExecutable", (void **)&s_rl_get_path);
+    return s_rpx_api_ver >= 1;
+}
+
+static bool rpx_loader_running_wuhb(char *path_out, size_t path_sz)
+{
+    if (!rpx_loader_init() || s_rpx_api_ver < 2 || !s_rl_get_path)
+        return false;
+    char rel[512] = "";
+    if (s_rl_get_path(rel, sizeof(rel)) != 0 || !rel[0])
+        return false;
+    const char *p = rel;
+    if (!strncasecmp(p, "fs:/vol/external01/", 19)) p += 19;
+    else if (!strncasecmp(p, "sd:/", 4)) p += 4;
+    while (*p == '/') p++;
+    if (!ends_with_ci(p, ".wuhb"))
+        return false;
+    char full[600];
+    snprintf(full, sizeof(full), "fs:/vol/external01/%s", p);
+    if (FILE *f = fopen(full, "rb"))
+    {
+        fclose(f);
+        snprintf(path_out, path_sz, "%s", full);
+        return true;
+    }
+    return false;
+}
+
+static int32_t rpx_loader_unmount_bundle()
+{
+    if (!rpx_loader_init() || !s_rl_unmount)
+        return -99;
+    return s_rl_unmount();
+}
+
 bool wiiu_updater_find_wuhb(char *path_out, size_t path_sz)
 {
+    if (rpx_loader_running_wuhb(path_out, path_sz))
+        return true;
     static const char *const candidates[] = {
         "fs:/vol/external01/wiiu/apps/nulldc/nulldc.wuhb",
         "fs:/vol/external01/wiiu/apps/nulldc.wuhb",
         "fs:/vol/external01/wiiu/apps/nulldc4wiiu/nulldc.wuhb",
         "fs:/vol/external01/wiiu/apps/nullDC/nulldc.wuhb",
+        "fs:/vol/external01/wiiu/apps/nulldc4wiiu/nulldc4wiiu.wuhb",
+        "fs:/vol/external01/wiiu/apps/nulldc4wiiu.wuhb",
     };
     for (const char *p : candidates)
     {
@@ -300,6 +423,39 @@ bool wiiu_updater_find_wuhb(char *path_out, size_t path_sz)
             snprintf(path_out, path_sz, "%s", p);
             return true;
         }
+    }
+    const char *apps_dir = "fs:/vol/external01/wiiu/apps";
+    if (DIR *d = opendir(apps_dir))
+    {
+        while (struct dirent *e = readdir(d))
+        {
+            if (e->d_name[0] == '.') continue;
+            std::string full = std::string(apps_dir) + "/" + e->d_name;
+            if (ends_with_ci(e->d_name, ".wuhb") && has_ci_substr(e->d_name, "nulldc"))
+            {
+                closedir(d);
+                snprintf(path_out, path_sz, "%s", full.c_str());
+                return true;
+            }
+            if (DIR *sub = opendir(full.c_str()))
+            {
+                while (struct dirent *se = readdir(sub))
+                {
+                    if (se->d_name[0] == '.') continue;
+                    if (ends_with_ci(se->d_name, ".wuhb") &&
+                        (has_ci_substr(se->d_name, "nulldc") || has_ci_substr(e->d_name, "nulldc")))
+                    {
+                        std::string found = full + "/" + se->d_name;
+                        closedir(sub);
+                        closedir(d);
+                        snprintf(path_out, path_sz, "%s", found.c_str());
+                        return true;
+                    }
+                }
+                closedir(sub);
+            }
+        }
+        closedir(d);
     }
     return false;
 }
@@ -436,20 +592,65 @@ bool wiiu_updater_install(UpdaterProgressFn cb, void *user, char *status_out, si
 
     if (cb) cb("Installing safely...", 100, user);
     remove(bak.c_str());
-    if (rename(target, bak.c_str()) != 0)
+
+    // Unmount active .wuhb bundle in Aroma so SD rename/write isn't rejected with EBUSY (16)
+    const int32_t um_res = rpx_loader_unmount_bundle();
+    printf("[updater] RL_UnmountCurrentRunningBundle -> %d (api v%u)\n", (int)um_res, (unsigned)s_rpx_api_ver);
+
+    // Tier 1: atomic rename swap
+    bool installed = false;
+    int err1 = 0, err2 = 0;
+    if (rename(target, bak.c_str()) == 0)
     {
-        remove(tmp.c_str());
-        snprintf(status_out, status_sz, "Could not swap current nulldc.wuhb.");
+        if (rename(tmp.c_str(), target) == 0)
+        {
+            remove(bak.c_str());
+            installed = true;
+        }
+        else
+        {
+            err1 = errno;
+            rename(bak.c_str(), target);
+        }
+    }
+    else
+    {
+        err1 = errno;
+        // Tier 2: safe backup + in-place overwrite when Aroma rejects rename
+        int bak_err = 0;
+        const bool has_bak = copy_file_exact(target, bak.c_str(), &bak_err);
+        if (has_bak && copy_file_exact(tmp.c_str(), target, &err2))
+        {
+            remove(tmp.c_str());
+            remove(bak.c_str());
+            installed = true;
+        }
+        else
+        {
+            if (has_bak)
+            {
+                if (FILE *chk = fopen(target, "rb"))
+                {
+                    fseek(chk, 0, SEEK_END);
+                    const long sz = ftell(chk);
+                    fclose(chk);
+                    if (sz <= 0)
+                        copy_file_exact(bak.c_str(), target, nullptr);
+                }
+                remove(bak.c_str());
+            }
+            if (!err2) err2 = bak_err;
+        }
+    }
+
+    if (!installed)
+    {
+        // Tier 3: keep verified *.wuhb.new on SD instead of discarding it
+        snprintf(status_out, status_sz,
+                 "Verified %s saved as *.wuhb.new (err %d/%d um=%d). Rename it on SD.",
+                 info.remote_version, err1, err2, (int)um_res);
         return false;
     }
-    if (rename(tmp.c_str(), target) != 0)
-    {
-        rename(bak.c_str(), target);   // Restauración inmediata si falla
-        remove(tmp.c_str());
-        snprintf(status_out, status_sz, "Install error; restored previous nulldc.wuhb.");
-        return false;
-    }
-    remove(bak.c_str());
     snprintf(status_out, status_sz, "Installed %s! Exiting to Wii U Menu so Aroma loads the new build.",
              info.remote_version);
     return true;

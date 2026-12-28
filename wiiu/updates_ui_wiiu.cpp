@@ -311,25 +311,30 @@ uint32_t read_modal_input(bool *tapped, int *tx, int *ty)
         if (down && !s_touch_was)
         {
             *tapped = true;
-            *tx = (int)tp.x;
+            *tx = (int)tp.x - 160;
             *ty = (int)tp.y;
         }
         s_touch_was = down;
     }
+    else if (s_have)
+    {
+        s_vs.trigger = 0;
+    }
     if (s_have)
     {
+        const uint32_t act = s_vs.hold | s_vs.trigger;
         const float lx = s_vs.leftStick.x, ly = s_vs.leftStick.y;
         if (s_sy == 0) s_sy = (ly > 0.55f) ? -1 : (ly < -0.55f) ? 1 : 0;
         else if ((s_sy == -1 && ly < 0.30f) || (s_sy == 1 && ly > -0.30f)) s_sy = 0;
         if (s_sx == 0) s_sx = (lx < -0.55f) ? -1 : (lx > 0.55f) ? 1 : 0;
         else if ((s_sx == -1 && lx > -0.30f) || (s_sx == 1 && lx < 0.30f)) s_sx = 0;
 
-        if ((s_vs.hold & VPAD_BUTTON_UP)    || s_sy == -1) b |= UB_UP;
-        if ((s_vs.hold & VPAD_BUTTON_DOWN)  || s_sy == 1)  b |= UB_DOWN;
-        if ((s_vs.hold & VPAD_BUTTON_LEFT)  || s_sx == -1) b |= UB_LEFT;
-        if ((s_vs.hold & VPAD_BUTTON_RIGHT) || s_sx == 1)  b |= UB_RIGHT;
-        if (s_vs.hold & VPAD_BUTTON_A) b |= UB_A;
-        if (s_vs.hold & VPAD_BUTTON_B) b |= UB_B;
+        if ((act & VPAD_BUTTON_UP)    || s_sy == -1) b |= UB_UP;
+        if ((act & VPAD_BUTTON_DOWN)  || s_sy == 1)  b |= UB_DOWN;
+        if ((act & VPAD_BUTTON_LEFT)  || s_sx == -1) b |= UB_LEFT;
+        if ((act & VPAD_BUTTON_RIGHT) || s_sx == 1)  b |= UB_RIGHT;
+        if (act & VPAD_BUTTON_A) b |= UB_A;
+        if (act & VPAD_BUTTON_B) b |= UB_B;
     }
     for (int c = 0; c < 4; c++)
     {
