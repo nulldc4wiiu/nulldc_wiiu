@@ -1,6 +1,6 @@
 {
-  "id": "2026-12-14-u242",
-  "date": "2026-12-14",
-  "title": "U2.4.2: Per-Game Cheats & FPS Counter",
-  "body": "Added per-game cheat engine with online catalog & revision switcher, on-screen FPS counter in Quick Settings, and fps_limit fix. U2.4.1 save states stay compatible!"
+  "id": "2026-12-28-u25",
+  "date": "2026-12-28",
+  "title": "U2.5: Cover Carousel, 4x Parallel Covers & Aroma OTA Fix",
+  "body": "New 16:9 Dreamcast Cover Carousel (press - to toggle), 4x parallel cover downloads with instant .ncov cache, centered modals, and fixed Aroma OTA updates (#23). Users on U2.4: replace nulldc.wuhb manually once to enable one-click updates going forward."
 }
