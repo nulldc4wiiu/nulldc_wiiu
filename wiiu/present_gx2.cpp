@@ -1997,7 +1997,8 @@ static void blit_ex(GX2Texture *t, GX2RBuffer *pbuf, GX2Sampler *smp)
 static void blit(GX2Texture *t)
 {
     ensure_vmu_buffers();
-    GX2RBuffer *pbuf = (t == &ui_tex ? t->surface.width == 1280 : g_ratio_preset == 1) ? &full_pos_buf : &pos_buf;
+    const bool ui_wide = (t->surface.width * 9 == t->surface.height * 16);
+    GX2RBuffer *pbuf = (t == &ui_tex ? ui_wide : g_ratio_preset == 1) ? &full_pos_buf : &pos_buf;
     blit_ex(t, pbuf, &sampler);
 }
 

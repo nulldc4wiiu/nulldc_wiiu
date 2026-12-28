@@ -15,6 +15,7 @@
 #include <vector>
 #include "usb_wiiu.h"
 #include "cover_wiiu.h"
+#include "carousel_wiiu.h"
 #include "types.h"
 #include <sys/stat.h>   // mkdir (gamecfg/); after types.h, whose config.h redefines the endian macros
 #include "kpad_wiiu.h"
@@ -179,13 +180,17 @@ struct TouchTap { bool tapped; int x, y; };
 TouchTap s_tap = { false, 0, 0 };
 bool s_touch_was = false;
 bool s_plus_alone = false, s_plus_dirty = false, s_plus_tapped = false;
+bool s_minus_alone = false, s_minus_dirty = false, s_minus_tapped = false;
+bool s_carousel_nav = false;
+int s_stick_x_dir = 0;
 std::string s_last_notice_seen;
 u32 s_upd_badge_x = 0, s_upd_badge_w = 0;
 
 // the core's buttons, as a set over all controllers
 static float s_right_y;   // right stick of the GamePad or a Classic/Pro Controller: scrolls the synopsis
-u32 read_buttons()
+u32 read_buttons(bool allow_carousel = false)
 {
+    const bool carousel_nav = allow_carousel && s_carousel_nav;
     u32 b = 0;
     bool plus_now = false, minus_now = false;
     static VPADStatus s_vs;
@@ -205,7 +210,8 @@ u32 read_buttons()
         if (down && !s_touch_was)
         {
             s_tap.tapped = true;
-            s_tap.x = (int)tp.x;   // the menu is the left 960 of 1280x720
+            const bool full_1280 = carousel_nav && !picker_core_view()->options && !picker_core_view()->help;
+            s_tap.x = full_1280 ? (int)tp.x : ((int)tp.x - 160);
             s_tap.y = (int)tp.y;
         }
         s_touch_was = down;
@@ -220,10 +226,15 @@ u32 read_buttons()
     {
         s_right_y = s_vs.rightStick.y;
         const float ly = s_vs.leftStick.y;
+        const float lx = s_vs.leftStick.x;
         if (s_stick_dir == 0)
             s_stick_dir = (ly > 0.55f) ? -1 : (ly < -0.55f) ? 1 : 0;
         else if ((s_stick_dir == -1 && ly < 0.30f) || (s_stick_dir == 1 && ly > -0.30f))
             s_stick_dir = 0;
+        if (s_stick_x_dir == 0)
+            s_stick_x_dir = (lx < -0.55f) ? -1 : (lx > 0.55f) ? 1 : 0;
+        else if ((s_stick_x_dir == -1 && lx > -0.30f) || (s_stick_x_dir == 1 && lx < 0.30f))
+            s_stick_x_dir = 0;
 
         const u32 trig = s_vs.trigger;
         const u32 active = trig ? trig : s_vs.hold;
@@ -238,7 +249,9 @@ u32 read_buttons()
             b |= PICKER_BTN_PAGE_DOWN;
         else if (in_help && (active & VPAD_BUTTON_LEFT))
             b |= PICKER_BTN_PAGE_UP;
-        else if (!in_opts && !in_help && (active & VPAD_BUTTON_RIGHT))
+        else if (!in_opts && !in_help && !carousel_nav && (active & VPAD_BUTTON_RIGHT))
+            b |= PICKER_BTN_GAME_CFG;
+        else if (!in_opts && !in_help && carousel_nav && (active & VPAD_BUTTON_UP))
             b |= PICKER_BTN_GAME_CFG;
         else if (active & VPAD_BUTTON_B)
             b |= PICKER_BTN_BACK;
@@ -250,6 +263,13 @@ u32 read_buttons()
             b |= PICKER_BTN_PAGE_UP;
         else if (active & (VPAD_BUTTON_R | VPAD_BUTTON_ZR))
             b |= PICKER_BTN_PAGE_DOWN;
+        else if (!in_opts && !in_help && carousel_nav)
+        {
+            if ((active & VPAD_BUTTON_LEFT) || s_stick_x_dir == -1)
+                b |= PICKER_BTN_UP;
+            if ((active & VPAD_BUTTON_RIGHT) || s_stick_x_dir == 1)
+                b |= PICKER_BTN_DOWN;
+        }
         else
         {
             if ((active & VPAD_BUTTON_UP) || s_stick_dir == -1)
@@ -273,16 +293,28 @@ u32 read_buttons()
         const bool classic = p.ext == 2;
         if (classic && (p.ry > 0.5f || p.ry < -0.5f))
             s_right_y = p.ry;
-        if ((p.core & 0x0800) || (classic && (p.exp & 0x0001)) || p.ly > 0.6f)
-            b |= PICKER_BTN_UP;
-        if ((p.core & 0x0400) || (classic && (p.exp & 0x4000)) || p.ly < -0.6f)
-            b |= PICKER_BTN_DOWN;
+        if (!in_opts && !in_help && carousel_nav)
+        {
+            if ((p.core & 0x0100) || (classic && (p.exp & 0x0002)) || p.lx < -0.6f)
+                b |= PICKER_BTN_UP;
+            if ((p.core & 0x0200) || (classic && (p.exp & 0x8000)) || p.lx > 0.6f)
+                b |= PICKER_BTN_DOWN;
+            if ((p.core & 0x0800) || (classic && (p.exp & 0x0001)))
+                b |= PICKER_BTN_GAME_CFG;
+        }
+        else
+        {
+            if ((p.core & 0x0800) || (classic && (p.exp & 0x0001)) || p.ly > 0.6f)
+                b |= PICKER_BTN_UP;
+            if ((p.core & 0x0400) || (classic && (p.exp & 0x4000)) || p.ly < -0.6f)
+                b |= PICKER_BTN_DOWN;
+            if (classic && (p.exp & 0x8000))
+                b |= in_opts ? PICKER_BTN_ACCEPT : (in_help ? PICKER_BTN_PAGE_DOWN : PICKER_BTN_GAME_CFG);
+            if (classic && (p.exp & 0x0002))
+                b |= in_opts ? PICKER_BTN_PREV : (in_help ? PICKER_BTN_PAGE_UP : 0);
+        }
         if ((p.core & 0x0008) || (classic && (p.exp & 0x0010)))
             b |= PICKER_BTN_ACCEPT;
-        if (classic && (p.exp & 0x8000))
-            b |= in_opts ? PICKER_BTN_ACCEPT : (in_help ? PICKER_BTN_PAGE_DOWN : PICKER_BTN_GAME_CFG);
-        if (classic && (p.exp & 0x0002))
-            b |= in_opts ? PICKER_BTN_PREV : (in_help ? PICKER_BTN_PAGE_UP : 0);
         if ((p.core & 0x0002) || (classic && (p.exp & 0x0020)))
             b |= PICKER_BTN_HELP;
         if ((p.core & 0x0001) || (classic && (p.exp & 0x0008)))
@@ -299,9 +331,12 @@ u32 read_buttons()
         if ((p.core & 0x1000) || (classic && (p.exp & 0x1000))) minus_now = true;
     }
     if (minus_now) s_plus_dirty = true;
+    if (plus_now)  s_minus_dirty = true;
     if (!plus_now && s_plus_alone && !s_plus_dirty) s_plus_tapped = true;
-    if (!plus_now && !minus_now) s_plus_dirty = false;
+    if (!minus_now && s_minus_alone && !s_minus_dirty) s_minus_tapped = true;
+    if (!plus_now && !minus_now) { s_plus_dirty = false; s_minus_dirty = false; }
     s_plus_alone = plus_now;
+    s_minus_alone = minus_now;
     return b;
 }
 
@@ -777,15 +812,24 @@ static void draw_cover_card(u32 *side)
 // the 960x720 menu as the left part of a 16:9 picture, so nothing is stretched
 void show_wide(const u32 *px)
 {
-    static std::vector<u32> wide((W + COVER_PANEL_W) * H), side(W * H);
-    draw_cover_card(side.data());
+    (void)&draw_cover_card;
+    const u32 full_w = W + COVER_PANEL_W;
+    const u32 pad_l = COVER_PANEL_W / 2;
+    static std::vector<u32> wide(full_w * H);
     for (u32 y = 0; y < H; y++)
     {
-        u32 *row = &wide[y * (W + COVER_PANEL_W)];
-        memcpy(row, &px[y * W], W * 4);
-        memcpy(row + W - 8, &side[y * W], (COVER_PANEL_W + 8) * 4);
+        u32 bg_col = BG;
+        if (y < 54) bg_col = BG_BAR;
+        else if (y < 56) bg_col = ACCENT_BLUE;
+        else if (y == H - 48) bg_col = CARD_BORDER;
+        else if (y > H - 48) bg_col = BG_BAR;
+
+        u32 *row = &wide[y * full_w];
+        for (u32 x = 0; x < pad_l; x++) row[x] = bg_col;
+        memcpy(row + pad_l, &px[y * W], W * 4);
+        for (u32 x = pad_l + W; x < full_w; x++) row[x] = bg_col;
     }
-    wiiu_gx2_show_ui(wide.data(), W + COVER_PANEL_W, H);
+    wiiu_gx2_show_ui(wide.data(), full_w, H);
 }
 
 void draw(u32 *px)
@@ -1121,6 +1165,7 @@ const char *const rdelays[] = { "flycast (auto)", "on (hw-like)", "off (instant)
 const char *const vmu_modes[] = { "off", "corner (bottom-left)", "gamepad dedicated" };
 const char *const fps_limits[] = { "audio sync", "off (unlocked)" };
 const char *const folder_values[] = { "" };
+const char *const menu_views[] = { "carousel", "list" };
 const picker_option options[] = {
     { "fastmem", "Fast memory",
       "Dreamcast memory mapped straight into the Wii U's: about 12% faster in 3D games. Turn it off if a game "
@@ -1183,6 +1228,15 @@ const picker_option options[] = {
     { "games_folder", "Games folder",
       "Press A to choose where your games are, on the SD card or USB drive. The default lists wiiu/nulldc on both.",
       folder_values, 1, 0, 1 },
+    { "menu_view", "Menu view",
+      "Carousel shows 3D Dreamcast cases (default); List shows the 3-column view. Press MINUS anytime to switch.",
+      menu_views, 2, 0 },
+    { "case_frame", "Dreamcast case frame",
+      "Adds the curved Dreamcast spine and acrylic jewel-case frame over game covers in Carousel view.",
+      on_off, 2, 0 },
+    { "launch_anim", "Launch animation",
+      "Plays the Dreamcast case-opening and disc-insertion animation before booting a game (A/B skips).",
+      on_off, 2, 0 },
 };
 int options_count() { return (int)(sizeof(options) / sizeof(options[0])); }
 const int WIIU_GAME_OPTIONS = 4;   // fastmem, lightgun, render, slow_sound: read after the game is chosen
@@ -2487,6 +2541,78 @@ void wiiu_show_wide(const void *px)
     show_wide((const u32 *)px);
 }
 
+static int opt_id_by_key(const char *key)
+{
+    for (int i = 0; i < options_count(); i++)
+        if (!strcmp(options[i].key, key))
+            return i;
+    return -1;
+}
+
+static int opt_val_by_key(const char *key, int def_val)
+{
+    const int id = opt_id_by_key(key);
+    return id >= 0 ? picker_core_option(id) : def_val;
+}
+
+static const char *carousel_ext_tag(const char *p)
+{
+    if (!p || !*p) return "BIOS";
+    const char *dot = strrchr(p, '.');
+    if (!dot) return "DISC";
+    if (!strcasecmp(dot, ".gdi")) return "GDI";
+    if (!strcasecmp(dot, ".chd")) return "CHD";
+    if (!strcasecmp(dot, ".cdi")) return "CDI";
+    if (!strcasecmp(dot, ".cue")) return "CUE";
+    return "DISC";
+}
+
+static void build_carousel_state(CarouselState &st, std::vector<CarouselGame> &list,
+                                 char *clk_buf, size_t clk_sz, const picker_view &v)
+{
+    list.clear();
+    list.reserve((size_t)v.count);
+    for (int i = 0; i < v.count; i++)
+    {
+        const picker_entry *e = picker_core_entry(i);
+        list.push_back(CarouselGame{
+            e && e->name ? e->name : "",
+            e && e->path ? e->path : "",
+            carousel_ext_tag(e ? e->path : "")
+        });
+    }
+    const picker_entry *sel_e = picker_core_selected();
+    if (sel_e)
+        refresh_meta(v.sel, sel_e);
+
+    UpdaterInfo ui;
+    wiiu_updater_get(&ui);
+    OSCalendarTime ct;
+    OSTicksToCalendarTime(OSGetTime(), &ct);
+    snprintf(clk_buf, clk_sz, "%02d:%02d", ct.tm_hour, ct.tm_min);
+
+    st.games = list.data();
+    st.count = (int)list.size();
+    st.sel = v.sel;
+    st.case_frame = opt_val_by_key("case_frame", 0) == 0;
+    st.bios_ok = s_bios_ok;
+    st.has_update_badge = ui.update_available || (ui.has_notice && s_last_notice_seen != ui.notice_id);
+    st.version_str = NULLDC_WIIU_VERSION;
+    st.region_str = s_meta.region[0] ? s_meta.region : nullptr;
+    st.vga_str = s_meta.detailed_loaded ? (s_meta.vga_ok ? "VGA Supported" : "Non-VGA (Composite)") : nullptr;
+    st.clock_str = clk_buf;
+    st.battery = s_battery;
+}
+
+static u32 s_anim_skip_prev = ~0u;
+static bool carousel_anim_skip_check()
+{
+    const u32 cur = read_buttons();
+    const u32 pressed = cur & ~s_anim_skip_prev;
+    s_anim_skip_prev = cur;
+    return (pressed & (PICKER_BTN_ACCEPT | PICKER_BTN_BACK)) != 0;
+}
+
 bool wiiu_pick_game(const char *home, char *path, size_t size)
 {
     s_in_picker = true;
@@ -2518,6 +2644,8 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
         wiiu_updater_check_async();
     UpdaterState last_upd_state = UPD_IDLE;
     s_plus_alone = s_plus_dirty = s_plus_tapped = false;
+    s_minus_alone = s_minus_dirty = s_minus_tapped = false;
+    carousel_reset_anim(picker_core_view()->sel);
 
     std::vector<u32> px(W * H);
     bool chosen = false;
@@ -2529,7 +2657,8 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
     s_tap.tapped = false;
     while (wiiu_app_running())
     {
-        u32 btns = read_buttons();
+        s_carousel_nav = !picker_core_view()->options && !picker_core_view()->help && (opt_val_by_key("menu_view", 0) == 0);
+        u32 btns = read_buttons(true);
         u32 pressed = btns & ~prev_btns;
         prev_btns = btns;
 
@@ -2579,6 +2708,25 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
                 {
                     if (tap.x >= 260 && tap.x < 520) { btns |= PICKER_BTN_HELP; pressed |= PICKER_BTN_HELP; }
                     else if (tap.x >= 520) { btns |= PICKER_BTN_BACK; pressed |= PICKER_BTN_BACK; }
+                }
+            }
+            else if (s_carousel_nav)
+            {
+                if (tap.y >= 4 && tap.y < 52 && tap.x >= 280 && tap.x < 480)
+                    s_plus_tapped = true;
+                else if (tap.y >= (int)(H - 48))
+                {
+                    if (tap.x < 280) s_minus_tapped = true;
+                    else if (tap.x < 480) { btns |= PICKER_BTN_GAME_CFG; pressed |= PICKER_BTN_GAME_CFG; }
+                    else if (tap.x < 640) { btns |= PICKER_BTN_OPTIONS; pressed |= PICKER_BTN_OPTIONS; }
+                    else if (tap.x < 780) { btns |= PICKER_BTN_HELP; pressed |= PICKER_BTN_HELP; }
+                    else s_plus_tapped = true;
+                }
+                else if (tap.y >= 90 && tap.y < 630)
+                {
+                    if (tap.x < 300) { btns |= PICKER_BTN_UP; pressed |= PICKER_BTN_UP; }
+                    else if (tap.x >= 660) { btns |= PICKER_BTN_DOWN; pressed |= PICKER_BTN_DOWN; }
+                    else { btns |= PICKER_BTN_ACCEPT; pressed |= PICKER_BTN_ACCEPT; }
                 }
             }
             else
@@ -2650,6 +2798,21 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
             continue;
         }
         s_plus_tapped = false;
+
+        if (!picker_core_view()->options && !picker_core_view()->help && s_minus_tapped)
+        {
+            s_minus_tapped = false;
+            const int mid = opt_id_by_key("menu_view");
+            if (mid >= 0)
+            {
+                const int next_v = (picker_core_option(mid) == 0) ? 1 : 0;
+                set_global_opt(mid, next_v);
+                if (next_v == 0)
+                    carousel_reset_anim(picker_core_view()->sel);
+                first = true;
+            }
+        }
+        s_minus_tapped = false;
 
         // Y inside Options -> Quick Profiles & Factory Reset
         if (picker_core_view()->options && (pressed & PICKER_BTN_HELP))
@@ -2750,7 +2913,42 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
         OSCalendarTime ct;
         OSTicksToCalendarTime(OSGetTime(), &ct);
         const picker_view &v = *picker_core_view();
-        if (scroll_synopsis() | cover_changed() || first || ct.tm_min != last_min || memcmp(&v, &shown, sizeof(v)))
+        const bool in_carousel = !v.options && !v.help && (opt_val_by_key("menu_view", 0) == 0);
+        if (in_carousel)
+        {
+            if (first || v.sel != shown.sel)
+            {
+                const std::string cdir = default_folder + "/covers";
+                const picker_entry *se = picker_core_selected();
+                cover_request(cdir.c_str(), (se && se->path) ? se->path : "", false);
+                const char *pf[12];
+                int n_pf = 0;
+                const int offs[12] = { 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6 };
+                for (int k = 0; k < 12; k++)
+                {
+                    const int ni = v.sel + offs[k];
+                    if (ni >= 0 && ni < v.count)
+                    {
+                        const picker_entry *ne = picker_core_entry(ni);
+                        if (ne && ne->path && ne->path[0])
+                            pf[n_pf++] = ne->path;
+                    }
+                }
+                cover_prefetch(cdir.c_str(), pf, n_pf);
+            }
+            if (cover_changed() || carousel_animating() || first || ct.tm_min != last_min || memcmp(&v, &shown, sizeof(v)))
+            {
+                std::vector<CarouselGame> clist;
+                CarouselState cst = {};
+                char clk[16];
+                build_carousel_state(cst, clist, clk, sizeof(clk), v);
+                carousel_draw(&cst);
+                shown = v;
+                last_min = ct.tm_min;
+                first = false;
+            }
+        }
+        else if (scroll_synopsis() | cover_changed() || first || ct.tm_min != last_min || memcmp(&v, &shown, sizeof(v)))
         {
             draw(px.data());
             shown = v;
@@ -2763,6 +2961,15 @@ bool wiiu_pick_game(const char *home, char *path, size_t size)
     {
         const picker_entry *e = picker_core_selected();
         snprintf(path, size, "%s", e->path);
+        if (e->path[0] != 0 && opt_val_by_key("launch_anim", 0) == 0)
+        {
+            std::vector<CarouselGame> clist;
+            CarouselState cst = {};
+            char clk[16];
+            build_carousel_state(cst, clist, clk, sizeof(clk), *picker_core_view());
+            s_anim_skip_prev = ~0u;
+            carousel_play_launch_anim(&cst, carousel_anim_skip_check);
+        }
         draw_launching_screen(px.data(), e->name, e->path[0] == 0);
         wiiu_gx2_frame();
         wiiu_settings_set(wiiu_config_path(), "last_game", e->name);
